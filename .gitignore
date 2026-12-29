@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+
+# Build & TypeScript outputs
+dist/
+build/
+*.tsbuildinfo
+
+# Test & coverage artifacts
+coverage/
+playwright-report/
+test-results/
+blob-report/
+
+# Local environment secrets (keep .env.example tracked)
+.env
+.env.local
+.env.*.local
+
+# Logs & OS artifacts
+*.log
+.DS_Store
+
+# Local TLS certificates & private keys
+certs/*.pem
+certs/*.key

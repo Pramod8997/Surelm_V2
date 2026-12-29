@@ -1,0 +1,228 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  static-checks:
+    name: static-checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run typecheck
+        run: npm run typecheck
+
+      - name: Run lint
+        run: npm run lint
+
+      - name: Check formatting
+        run: npm run format:check
+
+      - name: Lint GitHub Actions workflows
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/repo:ro" -w /repo \
+            rhysd/actionlint:1.7.12@sha256:9d36088643581e728c969f35141f88139fec77280b2be23c1f66f8e40e1025e7 -color
+
+  security-scans:
+    name: security-scans
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout full git history for secret scanning
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 0
+
+      - name: Scan repository for leaked secrets
+        uses: trufflesecurity/trufflehog@3bd2b5887eb0efb8fa18bfd1d296032924e4ffdc # v3.99.9
+        with:
+          path: './'
+          extra_args: --results=verified,unknown
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Audit npm dependencies for high/critical vulnerabilities
+        run: npm audit --audit-level=high
+
+  unit-tests:
+    name: unit-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate ephemeral test secrets
+        run: |
+          set -euo pipefail
+          TOTP_KEY="$(openssl rand -hex 32)"
+          HMAC_SECRET="$(openssl rand -hex 24)"
+          PEPPER="$(openssl rand -hex 24)"
+          echo "::add-mask::${TOTP_KEY}"
+          echo "::add-mask::${HMAC_SECRET}"
+          echo "::add-mask::${PEPPER}"
+          {
+            echo "APP_ENV=test"
+            echo "HOST=127.0.0.1"
+            echo "DEMO_TOTP_ENCRYPTION_KEY=${TOTP_KEY}"
+            echo "LMS_HMAC_SECRET_LMS01=${HMAC_SECRET}"
+            echo "SESSION_HASH_PEPPER=${PEPPER}"
+          } >> "$GITHUB_ENV"
+
+      - name: Run unit tests
+        run: |
+          set -euo pipefail
+          mkdir -p test-results
+          npm run test:unit 2>&1 | tee test-results/unit-tests.log
+
+      - name: Upload unit test logs on failure
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unit-test-logs
+          path: test-results/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  integration-and-security-tests:
+    name: integration-and-security-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_DB: learntrace
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d learntrace"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate ephemeral DB credentials and runtime secrets
+        run: |
+          set -euo pipefail
+          MIG_PW="$(openssl rand -hex 24)"
+          APP_PW="$(openssl rand -hex 24)"
+          TOTP_KEY="$(openssl rand -hex 32)"
+          HMAC_SECRET="$(openssl rand -hex 24)"
+          PEPPER="$(openssl rand -hex 24)"
+          for secret_val in "$MIG_PW" "$APP_PW" "$TOTP_KEY" "$HMAC_SECRET" "$PEPPER"; do
+            echo "::add-mask::${secret_val}"
+          done
+          {
+            echo "ADMIN_DATABASE_URL=postgres://postgres@127.0.0.1:5432/learntrace"
+            echo "MIGRATOR_DATABASE_URL=postgres://learntrace_migrator:${MIG_PW}@127.0.0.1:5432/learntrace"
+            echo "DATABASE_URL=postgres://learntrace_app:${APP_PW}@127.0.0.1:5432/learntrace"
+            echo "APP_ENV=test"
+            echo "HOST=127.0.0.1"
+            echo "DEMO_TOTP_ENCRYPTION_KEY=${TOTP_KEY}"
+            echo "LMS_HMAC_SECRET_LMS01=${HMAC_SECRET}"
+            echo "SESSION_HASH_PEPPER=${PEPPER}"
+          } >> "$GITHUB_ENV"
+
+      - name: Bootstrap least-privilege PostgreSQL 16 roles
+        run: node scripts/bootstrap-db.mjs --verify-roles
+
+      - name: Apply forward-only migrations as learntrace_migrator
+        run: node scripts/migrate.mjs --verify-roles
+
+      - name: Verify migration idempotency on clean re-run
+        run: node scripts/migrate.mjs --verify-roles
+
+      - name: Run integration tests strictly as learntrace_app
+        run: |
+          set -euo pipefail
+          mkdir -p test-results
+          env -u ADMIN_DATABASE_URL -u MIGRATOR_DATABASE_URL -u DEMO_SEED_DATABASE_URL \
+            npm run test:integration 2>&1 | tee test-results/integration-tests.log
+
+      - name: Run security tests strictly as learntrace_app
+        run: |
+          set -euo pipefail
+          mkdir -p test-results
+          env -u ADMIN_DATABASE_URL -u MIGRATOR_DATABASE_URL -u DEMO_SEED_DATABASE_URL \
+            npm run test:security 2>&1 | tee test-results/security-tests.log
+
+      - name: Upload integration and security test logs on failure
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: integration-security-logs
+          path: test-results/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  build-check:
+    name: build-check
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build all workspaces
+        run: npm run build
+
+      - name: Scan frontend bundle for secret leaks
+        run: node scripts/check-bundle-secrets.mjs

@@ -1,0 +1,141 @@
+name: Container and Migrations
+
+on:
+  push:
+    paths:
+      - 'Dockerfile'
+      - 'docker-compose.yml'
+      - 'db/migrations/**'
+      - 'package*.json'
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'Dockerfile'
+      - 'docker-compose.yml'
+      - 'db/migrations/**'
+      - 'package*.json'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  migration-idempotency:
+    name: migration-idempotency
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_DB: learntrace
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d learntrace"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate ephemeral DB credentials
+        run: |
+          set -euo pipefail
+          MIG_PW="$(openssl rand -hex 24)"
+          APP_PW="$(openssl rand -hex 24)"
+          echo "::add-mask::${MIG_PW}"
+          echo "::add-mask::${APP_PW}"
+          {
+            echo "ADMIN_DATABASE_URL=postgres://postgres@127.0.0.1:5432/learntrace"
+            echo "MIGRATOR_DATABASE_URL=postgres://learntrace_migrator:${MIG_PW}@127.0.0.1:5432/learntrace"
+            echo "DATABASE_URL=postgres://learntrace_app:${APP_PW}@127.0.0.1:5432/learntrace"
+          } >> "$GITHUB_ENV"
+
+      - name: Bootstrap clean PostgreSQL 16 roles
+        run: node scripts/bootstrap-db.mjs --verify-roles
+
+      - name: Run clean forward-only migrations
+        run: node scripts/migrate.mjs --verify-roles
+
+      - name: Verify clean re-migrate idempotency
+        run: node scripts/migrate.mjs --verify-roles
+
+  container-and-trivy:
+    name: container-and-trivy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - name: Run Trivy filesystem vulnerability scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'sarif'
+          output: 'trivy-fs.sarif'
+          severity: 'CRITICAL,HIGH'
+          exit-code: '1'
+
+      - name: Upload Trivy filesystem SARIF results
+        if: ${{ always() && hashFiles('trivy-fs.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: 'trivy-fs.sarif'
+          category: 'trivy-fs'
+
+      - name: Verify Dockerfile exists and build non-root image
+        run: |
+          set -euo pipefail
+          if [ ! -f Dockerfile ]; then
+            echo "::error::Dockerfile does not exist yet (scheduled for Milestone 1)."
+            exit 1
+          fi
+          IMAGE_REF="learntrace-app:${GITHUB_SHA}"
+          echo "IMAGE_REF=${IMAGE_REF}" >> "$GITHUB_ENV"
+          docker build -t "${IMAGE_REF}" .
+          CONFIG_USER="$(docker image inspect --format '{{.Config.User}}' "${IMAGE_REF}")"
+          RUNTIME_UID="$(docker run --rm --entrypoint id "${IMAGE_REF}" -u)"
+          if [ -z "${CONFIG_USER}" ] || [ "${CONFIG_USER}" = "0" ] || [ "${CONFIG_USER}" = "root" ] || [ "${RUNTIME_UID}" = "0" ]; then
+            echo "::error::Container image must declare and run as a non-root USER (Config.User='${CONFIG_USER}', uid='${RUNTIME_UID}')."
+            exit 1
+          fi
+
+      - name: Run Trivy container image vulnerability scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: 'image'
+          image-ref: ${{ env.IMAGE_REF }}
+          format: 'sarif'
+          output: 'trivy-image.sarif'
+          severity: 'CRITICAL,HIGH'
+          exit-code: '1'
+
+      - name: Upload Trivy image SARIF results
+        if: ${{ always() && hashFiles('trivy-image.sarif') != '' }}
+        uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          sarif_file: 'trivy-image.sarif'
+          category: 'trivy-image'

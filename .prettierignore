@@ -1,0 +1,10 @@
+node_modules
+dist
+coverage
+*.pdf
+Docs/
+LearnTrace-blueprint.md
+SureLM-LearnTrace.html
+playwright-report
+test-results
+package-lock.json

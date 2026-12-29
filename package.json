@@ -1,0 +1,36 @@
+{
+  "name": "surelm-learntrace",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "typecheck": "npm --workspace=@learntrace/shared run typecheck && npm --workspace=@learntrace/server run typecheck && npm --workspace=@learntrace/web run typecheck",
+    "lint": "eslint .",
+    "format:check": "prettier --check .",
+    "format:write": "prettier --write .",
+    "build": "npm --workspace=@learntrace/shared run build && npm --workspace=@learntrace/server run build && npm --workspace=@learntrace/web run build",
+    "test:unit": "vitest run --config vitest.unit.config.ts",
+    "test:integration": "vitest run --config vitest.integration.config.ts",
+    "test:security": "vitest run --config vitest.security.config.ts",
+    "test:e2e": "node -e \"if (require('node:fs').existsSync('playwright.config.ts') === false) { console.error('E2E tests not configured yet (Milestone 4)'); process.exit(1); }\" && npx --no-install playwright test --config playwright.config.ts",
+    "ci": "node scripts/ci-local.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "@types/pg": "8.23.1",
+    "eslint": "10.17.0",
+    "pg": "8.23.1",
+    "prettier": "3.10.3",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.79.0",
+    "vite": "8.4.6",
+    "vitest": "5.1.2"
+  }
+}

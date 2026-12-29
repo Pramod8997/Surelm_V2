@@ -1,0 +1,124 @@
+name: Load Test (100-User Gate)
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  load-test:
+    name: load-test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_DB: learntrace
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d learntrace"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          cache: 'npm'
+
+      - name: Setup k6
+        uses: grafana/setup-k6-action@c47136d33d365efbeb9ae7266908b5dcf98cdece # v1.3.0
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build application
+        run: npm run build
+
+      - name: Generate ephemeral DB credentials and runtime secrets
+        run: |
+          set -euo pipefail
+          MIG_PW="$(openssl rand -hex 24)"
+          APP_PW="$(openssl rand -hex 24)"
+          TOTP_KEY="$(openssl rand -hex 32)"
+          HMAC_SECRET="$(openssl rand -hex 24)"
+          PEPPER="$(openssl rand -hex 24)"
+          for secret_val in "$MIG_PW" "$APP_PW" "$TOTP_KEY" "$HMAC_SECRET" "$PEPPER"; do
+            echo "::add-mask::${secret_val}"
+          done
+          {
+            echo "ADMIN_DATABASE_URL=postgres://postgres@127.0.0.1:5432/learntrace"
+            echo "MIGRATOR_DATABASE_URL=postgres://learntrace_migrator:${MIG_PW}@127.0.0.1:5432/learntrace"
+            echo "DATABASE_URL=postgres://learntrace_app:${APP_PW}@127.0.0.1:5432/learntrace"
+            echo "DEMO_SEED_DATABASE_URL=postgres://learntrace_migrator:${MIG_PW}@127.0.0.1:5432/learntrace"
+            echo "APP_ENV=local_demo"
+            echo "HOST=127.0.0.1"
+            echo "PORT=8443"
+            echo "DEMO_TOTP_ENCRYPTION_KEY=${TOTP_KEY}"
+            echo "LMS_HMAC_SECRET_LMS01=${HMAC_SECRET}"
+            echo "SESSION_HASH_PEPPER=${PEPPER}"
+          } >> "$GITHUB_ENV"
+
+      - name: Bootstrap PostgreSQL 16 roles
+        run: node scripts/bootstrap-db.mjs --verify-roles
+
+      - name: Apply forward-only migrations
+        run: node scripts/migrate.mjs --verify-roles
+
+      - name: Apply load-test seeds when present
+        run: |
+          set -euo pipefail
+          if [ -f scripts/seed-demo.mjs ]; then
+            node scripts/seed-demo.mjs
+          fi
+
+      - name: Run 100-user k6 release-gate load test
+        run: |
+          set -euo pipefail
+          if [ ! -f tests/load/release-gate-100u.js ]; then
+            echo "::error::tests/load/release-gate-100u.js does not exist yet (scheduled for Milestone 5)."
+            exit 1
+          fi
+          mkdir -p test-results
+          env -u ADMIN_DATABASE_URL -u MIGRATOR_DATABASE_URL -u DEMO_SEED_DATABASE_URL \
+            node apps/server/dist/server.js > test-results/load-server.log 2>&1 &
+          SERVER_PID=$!
+          cleanup() {
+            kill "$SERVER_PID" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8443/healthz >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8443/healthz >/dev/null
+          BASE_URL="http://127.0.0.1:8443" LMS_SECRET="$LMS_HMAC_SECRET_LMS01" \
+            k6 run --summary-export=test-results/k6-summary.json tests/load/release-gate-100u.js
+
+      - name: Upload k6 summary metrics artifact
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: k6-load-test-summary
+          path: |
+            test-results/k6-summary.json
+            test-results/load-server.log
+          retention-days: 14
+          if-no-files-found: ignore
