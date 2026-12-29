@@ -1,0 +1,57 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD:?Set POSTGRES_ADMIN_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-learntrace}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - learntrace_net
+    healthcheck:
+      test: ['CMD', 'pg_isready', '-h', '127.0.0.1', '-U', 'postgres', '-d', 'learntrace']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - '127.0.0.1:${PORT:-8443}:8443'
+    environment:
+      APP_ENV: ${APP_ENV:-local_demo}
+      HOST: '0.0.0.0'
+      PORT: '8443'
+      DOCKER_LOOPBACK_PUBLISH: '127.0.0.1'
+      TLS_CERT_PATH: '/app/certs/localhost.crt'
+      TLS_KEY_PATH: '/app/certs/localhost.key'
+      DATABASE_URL: ${DOCKER_DATABASE_URL:-postgres://learntrace_app:${POSTGRES_APP_PASSWORD:?Set POSTGRES_APP_PASSWORD or DOCKER_DATABASE_URL in .env}@postgres:5432/${POSTGRES_DB:-learntrace}}
+      DEMO_TOTP_ENCRYPTION_KEY: ${DEMO_TOTP_ENCRYPTION_KEY:?Set DEMO_TOTP_ENCRYPTION_KEY in .env}
+      LMS_HMAC_SECRET_LMS01: ${LMS_HMAC_SECRET_LMS01:?Set LMS_HMAC_SECRET_LMS01 in .env}
+      SESSION_HASH_PEPPER: ${SESSION_HASH_PEPPER:?Set SESSION_HASH_PEPPER in .env}
+    volumes:
+      - ./certs:/app/certs:ro
+    read_only: true
+    tmpfs:
+      - '/tmp'
+    cap_drop:
+      - 'ALL'
+    security_opt:
+      - 'no-new-privileges:true'
+    networks:
+      - learntrace_net
+
+networks:
+  learntrace_net:
+    driver: bridge
+
+volumes:
+  postgres_data:

@@ -232,9 +232,19 @@ export async function bootstrapDatabase({ adminUrl, migratorUrl, appUrl }) {
     );
     for (const { tablename } of tables) {
       const safeTable = escapeSqlIdentifier(tablename);
-      await dbAdminClient.query(
-        `GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.${safeTable} TO learntrace_app`,
-      );
+      if (tablename === 'audit_logs' || tablename === 'deletion_tombstones') {
+        await dbAdminClient.query(
+          `GRANT SELECT, INSERT ON TABLE public.${safeTable} TO learntrace_app`,
+        );
+      } else if (tablename === 'learning_events') {
+        await dbAdminClient.query(
+          `GRANT SELECT, INSERT, UPDATE ON TABLE public.${safeTable} TO learntrace_app`,
+        );
+      } else {
+        await dbAdminClient.query(
+          `GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.${safeTable} TO learntrace_app`,
+        );
+      }
     }
 
     const roles = await verifyDatabaseRoles(dbAdminClient);

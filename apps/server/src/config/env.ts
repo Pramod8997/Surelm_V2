@@ -22,6 +22,8 @@ export interface ServerConfig {
   readonly lmsHmacSecretLms01?: string;
   readonly sessionHashPepper?: string;
   readonly dockerLoopbackPublish?: string;
+  readonly tlsCertPath?: string;
+  readonly tlsKeyPath?: string;
   readonly pools: PoolLimits;
 }
 
@@ -65,6 +67,8 @@ const rawEnvSchema = z.object({
   LMS_HMAC_SECRET_LMS01: z.string().trim().min(1).optional(),
   SESSION_HASH_PEPPER: z.string().trim().min(1).optional(),
   DOCKER_LOOPBACK_PUBLISH: z.string().trim().optional(),
+  TLS_CERT_PATH: z.string().trim().min(1).optional(),
+  TLS_KEY_PATH: z.string().trim().min(1).optional(),
 });
 
 /**
@@ -105,6 +109,12 @@ export function parseServerConfig(
     throw new Error('DEMO_SEED_DATABASE_URL is forbidden when APP_ENV is not local_demo');
   }
 
+  const hasCertPath = parsed.TLS_CERT_PATH !== undefined;
+  const hasKeyPath = parsed.TLS_KEY_PATH !== undefined;
+  if (hasCertPath !== hasKeyPath) {
+    throw new Error('TLS_CERT_PATH and TLS_KEY_PATH must both be set together or both omitted');
+  }
+
   return {
     appEnv: parsed.APP_ENV,
     host: parsed.HOST,
@@ -114,6 +124,8 @@ export function parseServerConfig(
     lmsHmacSecretLms01: parsed.LMS_HMAC_SECRET_LMS01,
     sessionHashPepper: parsed.SESSION_HASH_PEPPER,
     dockerLoopbackPublish: parsed.DOCKER_LOOPBACK_PUBLISH,
+    tlsCertPath: parsed.TLS_CERT_PATH,
+    tlsKeyPath: parsed.TLS_KEY_PATH,
     pools: POOL_LIMITS,
   };
 }

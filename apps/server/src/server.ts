@@ -3,7 +3,13 @@ import { parseServerConfig } from './config/env.js';
 
 async function main(): Promise<void> {
   const config = parseServerConfig(process.env);
-  const app = await buildApp({ logger: config.appEnv !== 'test' });
+  const app = await buildApp({
+    logger: config.appEnv !== 'test',
+    appEnv: config.appEnv,
+    dockerLoopbackPublish: config.dockerLoopbackPublish,
+    tlsCertPath: config.tlsCertPath,
+    tlsKeyPath: config.tlsKeyPath,
+  });
 
   const shutdown = async (signal: string): Promise<void> => {
     app.log.info({ signal }, 'Shutting down server');
