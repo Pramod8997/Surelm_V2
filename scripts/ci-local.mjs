@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import net from 'node:net';
@@ -86,6 +86,7 @@ function detectDockerRunner() {
     if (wslProbe.status === 0) {
       return {
         label: 'WSL Ubuntu Docker',
+        isWsl: true,
         exec: (dockerArgs, opts = {}) =>
           runCommand('wsl', ['-d', 'Ubuntu', '-u', 'root', 'docker', ...dockerArgs], opts),
       };
@@ -278,6 +279,13 @@ async function runDatabaseGates({ withDb, skipDb }) {
   const migratorUrl = `postgres://learntrace_migrator:${migratorPw}@127.0.0.1:${port}/learntrace`;
   const appUrl = `postgres://learntrace_app:${appPw}@127.0.0.1:${port}/learntrace`;
 
+  const keepaliveProc = dockerRunner.isWsl
+    ? spawn('wsl', ['-d', 'Ubuntu', '-u', 'root', 'sleep', '600'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      })
+    : null;
+
   console.log(
     `\n==> Starting ephemeral PG16 container via ${dockerRunner.label} on 127.0.0.1:${port}`,
   );
@@ -302,6 +310,9 @@ async function runDatabaseGates({ withDb, skipDb }) {
   );
 
   if (startRes.status !== 0) {
+    if (keepaliveProc) {
+      keepaliveProc.kill();
+    }
     throw new Error(
       `Failed to start ephemeral postgres:16-alpine container: ${startRes.stderr || startRes.stdout}`,
     );
@@ -348,6 +359,9 @@ async function runDatabaseGates({ withDb, skipDb }) {
   } finally {
     console.log(`\n==> Cleaning up ephemeral container ${containerName}`);
     dockerRunner.exec(['rm', '-f', containerName], { capture: true });
+    if (keepaliveProc) {
+      keepaliveProc.kill();
+    }
   }
 }
 

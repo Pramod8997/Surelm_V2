@@ -17,6 +17,7 @@ import { registerActivityRoutes } from './modules/activity/routes.js';
 import { registerAuthRoutes } from './modules/authz/routes.js';
 import { registerCompletionRoutes } from './modules/completion/routes.js';
 import { registerIngestionRoutes } from './modules/ingestion/routes.js';
+import { registerInterventionRoutes } from './modules/interventions/routes.js';
 
 const LOOPBACK_HOST_HEADER_RE = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::(\d{1,5}))?$/i;
 
@@ -332,6 +333,11 @@ async function configureApp<TServer extends http.Server | https.Server>(
     await registerCompletionRoutes(app, {
       pools: options.pools,
       auth,
+    });
+    await registerInterventionRoutes(app, {
+      pools: options.pools,
+      auth,
+      appEnv,
     });
     const lmsSecrets: Record<string, string> = {
       ...(options.config?.lmsSecrets ?? {}),
