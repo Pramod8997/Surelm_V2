@@ -78,6 +78,11 @@ jobs:
       - name: Verify clean re-migrate idempotency
         run: node scripts/migrate.mjs --verify-roles
 
+      - name: Seed baseline fixtures and verify seed idempotency
+        run: |
+          node scripts/seed-db.mjs
+          node scripts/seed-db.mjs
+
   container-and-trivy:
     name: container-and-trivy
     runs-on: ubuntu-24.04

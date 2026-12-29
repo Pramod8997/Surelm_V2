@@ -218,6 +218,7 @@ async function runDatabaseGates({ withDb, skipDb }) {
     runNodeScript('Verify migration idempotency (re-run)', 'scripts/migrate.mjs', [
       '--verify-roles',
     ]);
+    runNodeScript('Apply database seeds (as learntrace_migrator)', 'scripts/seed-db.mjs');
 
     const appEnv = buildAppRuntimeEnv(process.env, process.env.DATABASE_URL);
     runNpmStep('Run integration tests (as learntrace_app)', ['run', 'test:integration'], appEnv);
@@ -300,6 +301,12 @@ async function runDatabaseGates({ withDb, skipDb }) {
       'Verify migration idempotency on re-run',
       'scripts/migrate.mjs',
       ['--verify-roles'],
+      migrationEnv,
+    );
+    runNodeScript(
+      'Apply database seeds (as learntrace_migrator)',
+      'scripts/seed-db.mjs',
+      [],
       migrationEnv,
     );
 

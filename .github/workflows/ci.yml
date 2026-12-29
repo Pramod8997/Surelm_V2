@@ -181,6 +181,9 @@ jobs:
       - name: Verify migration idempotency on clean re-run
         run: node scripts/migrate.mjs --verify-roles
 
+      - name: Apply CI baseline database seeds as learntrace_migrator
+        run: node scripts/seed-db.mjs
+
       - name: Run integration tests strictly as learntrace_app
         run: |
           set -euo pipefail
