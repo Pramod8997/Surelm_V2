@@ -61,12 +61,17 @@ jobs:
           set -euo pipefail
           MIG_PW="$(openssl rand -hex 24)"
           APP_PW="$(openssl rand -hex 24)"
+          TOTP_KEY="$(openssl rand -hex 32)"
           echo "::add-mask::${MIG_PW}"
           echo "::add-mask::${APP_PW}"
+          echo "::add-mask::${TOTP_KEY}"
           {
             echo "ADMIN_DATABASE_URL=postgres://postgres@127.0.0.1:5432/learntrace"
             echo "MIGRATOR_DATABASE_URL=postgres://learntrace_migrator:${MIG_PW}@127.0.0.1:5432/learntrace"
+            echo "DEMO_SEED_DATABASE_URL=postgres://learntrace_migrator:${MIG_PW}@127.0.0.1:5432/learntrace"
             echo "DATABASE_URL=postgres://learntrace_app:${APP_PW}@127.0.0.1:5432/learntrace"
+            echo "APP_ENV=test"
+            echo "DEMO_TOTP_ENCRYPTION_KEY=${TOTP_KEY}"
           } >> "$GITHUB_ENV"
 
       - name: Bootstrap clean PostgreSQL 16 roles
@@ -78,10 +83,14 @@ jobs:
       - name: Verify clean re-migrate idempotency
         run: node scripts/migrate.mjs --verify-roles
 
-      - name: Seed baseline fixtures and verify seed idempotency
+      - name: Seed baseline/demo fixtures and verify clean-reset idempotency
         run: |
+          set -euo pipefail
           node scripts/seed-db.mjs
-          node scripts/seed-db.mjs
+          if [ -f scripts/seed-demo.mjs ]; then
+            node scripts/seed-demo.mjs --reset
+            node scripts/seed-demo.mjs
+          fi
 
   container-and-trivy:
     name: container-and-trivy

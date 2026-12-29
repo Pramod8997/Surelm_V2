@@ -32,13 +32,16 @@ interface BaselineIds {
   courseVersion2Id: string;
   cohort1Id: string;
   cohort2Id: string;
-  enr1Id: string;
-  enr2Id: string;
+  enr027Ai101Id: string;
+  enr027Ml201Id: string;
+  enr028Ai101Id: string;
+  enr028Ml201Id: string;
   concept1Id: string;
   item1Id: string;
   attempt1Id: string;
   alert1Id: string;
   alert2Id: string;
+  cohort1AlertIds: string[];
   intervention1Id: string;
   session1Id: string;
   job1Id: string;
@@ -112,7 +115,9 @@ async function loadBaselineIds(client: Client): Promise<BaselineIds> {
     const coh = new Map(cohRes.rows.map((r) => [r.cohort_code, r.cohort_id]));
 
     const enrRes = await client.query<{ source_enrollment_id: string; enrollment_id: string }>(
-      `SELECT source_enrollment_id, enrollment_id FROM enrollments`,
+      `SELECT source_enrollment_id, enrollment_id
+       FROM enrollments
+       WHERE source_enrollment_id IN ('ENR027', 'ENR027_ML201', 'ENR028', 'ENR028_ML201')`,
     );
     const enr = new Map(enrRes.rows.map((r) => [r.source_enrollment_id, r.enrollment_id]));
 
@@ -126,30 +131,41 @@ async function loadBaselineIds(client: Client): Promise<BaselineIds> {
     );
     const itm = new Map(itmRes.rows.map((r) => [r.item_code, r.item_id]));
 
-    const enr1Id = enr.get('ENR027') ?? '';
-    const enr2Id = enr.get('ENR028') ?? '';
+    const enr027Ai101Id = enr.get('ENR027') ?? '';
+    const enr028Ml201Id = enr.get('ENR028_ML201') ?? '';
+    const cohort1Id = coh.get('AI101-2026-F1') ?? '';
+    const cohort2Id = coh.get('ML201-2026-F1') ?? '';
 
     const attRes = await client.query<{ attempt_pk: string }>(
-      `SELECT attempt_pk FROM assessment_attempts WHERE enrollment_id = $1`,
-      [enr1Id],
+      `SELECT attempt_pk
+       FROM assessment_attempts
+       WHERE enrollment_id = $1
+       ORDER BY source_attempt_id ASC
+       LIMIT 1`,
+      [enr027Ai101Id],
     );
-    const alRes = await client.query<{ enrollment_id: string; alert_id: string }>(
-      `SELECT enrollment_id, alert_id FROM alerts`,
-    );
-    const al = new Map(alRes.rows.map((r) => [r.enrollment_id, r.alert_id]));
+    const alRes = await client.query<{
+      enrollment_id: string;
+      cohort_id: string;
+      alert_id: string;
+    }>(`SELECT enrollment_id, cohort_id, alert_id FROM alerts ORDER BY alert_id ASC`);
+    const alByEnr = new Map(alRes.rows.map((r) => [r.enrollment_id, r.alert_id]));
+    const cohort1AlertIds = alRes.rows
+      .filter((r) => r.cohort_id === cohort1Id)
+      .map((r) => r.alert_id);
 
-    const alert1Id = al.get(enr1Id) ?? '';
+    const alert1Id = alByEnr.get(enr027Ai101Id) ?? '';
     const ivRes = await client.query<{ intervention_id: string }>(
       `SELECT intervention_id FROM interventions WHERE alert_id = $1`,
       [alert1Id],
     );
     const jobRes = await client.query<{ job_id: string }>(
       `SELECT job_id FROM processing_jobs WHERE enrollment_id = $1`,
-      [enr1Id],
+      [enr027Ai101Id],
     );
     const evalRes = await client.query<{ eval_id: string }>(
       `SELECT eval_id FROM assignment_evaluations WHERE enrollment_id = $1`,
-      [enr1Id],
+      [enr027Ai101Id],
     );
 
     const l027Id = acc.get('L027') ?? '';
@@ -179,15 +195,18 @@ async function loadBaselineIds(client: Client): Promise<BaselineIds> {
       course2Id,
       courseVersion1Id: cv.get(course1Id) ?? '',
       courseVersion2Id: cv.get(course2Id) ?? '',
-      cohort1Id: coh.get('AI101-2026-F1') ?? '',
-      cohort2Id: coh.get('ML201-2026-F1') ?? '',
-      enr1Id,
-      enr2Id,
+      cohort1Id,
+      cohort2Id,
+      enr027Ai101Id,
+      enr027Ml201Id: enr.get('ENR027_ML201') ?? '',
+      enr028Ai101Id: enr.get('ENR028') ?? '',
+      enr028Ml201Id,
       concept1Id: con.get('retrieval_strategies') ?? '',
       item1Id: itm.get('Q045') ?? '',
       attempt1Id: attRes.rows[0]?.attempt_pk ?? '',
       alert1Id,
-      alert2Id: al.get(enr2Id) ?? '',
+      alert2Id: alByEnr.get(enr028Ml201Id) ?? '',
+      cohort1AlertIds,
       intervention1Id: ivRes.rows[0]?.intervention_id ?? '',
       session1Id: sessRes.rows[0]?.session_id ?? '',
       job1Id: jobRes.rows[0]?.job_id ?? '',
@@ -199,7 +218,11 @@ async function loadBaselineIds(client: Client): Promise<BaselineIds> {
     throw new Error('Failed to load CI baseline seed IDs');
   }
   for (const [k, v] of Object.entries(ids)) {
-    expect(v, `Missing baseline seeded ID: ${k}`).not.toBe('');
+    if (Array.isArray(v)) {
+      expect(v.length, `Empty baseline seeded array: ${k}`).toBeGreaterThan(0);
+    } else {
+      expect(v, `Missing baseline seeded ID: ${k}`).not.toBe('');
+    }
   }
   return ids;
 }
@@ -225,7 +248,7 @@ describe('Milestone 1 RLS pool isolation (Test 61) & 6-actor least-privilege bou
   it('Test 61: enforces zero session-variable leakage across max:1 pool transactions and fails closed when unset/empty', async () => {
     const pids = new Set<number>();
 
-    // Transaction 1: INST01 using literal SET LOCAL
+    // Transaction 1: INST01 using literal SET LOCAL -> sees Cohort 1 (AI101) ONLY
     const c1 = await isolatedPool.connect();
     try {
       await c1.query('BEGIN');
@@ -235,14 +258,18 @@ describe('Milestone 1 RLS pool isolation (Test 61) & 6-actor least-privilege bou
       await c1.query(`SET LOCAL app.role = 'instructor'`);
 
       const alerts1 = await c1.query<{ alert_id: string; cohort_id: string }>(
-        'SELECT alert_id, cohort_id FROM alerts',
+        'SELECT alert_id, cohort_id FROM alerts ORDER BY alert_id ASC',
       );
-      expect(alerts1.rows).toEqual([{ alert_id: ids.alert1Id, cohort_id: ids.cohort1Id }]);
+      expect(alerts1.rows.map((r) => r.alert_id)).toEqual(ids.cohort1AlertIds);
+      expect(alerts1.rows.every((r) => r.cohort_id === ids.cohort1Id)).toBe(true);
+      expect(alerts1.rows.some((r) => r.alert_id === ids.alert2Id)).toBe(false);
 
-      const enr1 = await c1.query<{ enrollment_id: string }>(
-        'SELECT enrollment_id FROM enrollments',
+      const enr1 = await c1.query<{ cohort_id: string; enrollment_id: string }>(
+        'SELECT cohort_id, enrollment_id FROM enrollments',
       );
-      expect(enr1.rows).toEqual([{ enrollment_id: ids.enr1Id }]);
+      expect(enr1.rows).toHaveLength(100);
+      expect(enr1.rows.every((r) => r.cohort_id === ids.cohort1Id)).toBe(true);
+      expect(enr1.rows.some((r) => r.enrollment_id === ids.enr028Ml201Id)).toBe(false);
       await c1.query('COMMIT');
     } finally {
       c1.release();
@@ -267,7 +294,7 @@ describe('Milestone 1 RLS pool isolation (Test 61) & 6-actor least-privilege bou
       c2.release();
     }
 
-    // Transaction 3: INST02 on the exact same backend connection
+    // Transaction 3: INST02 on the exact same backend connection -> sees Cohort 2 (ML201) ONLY
     const c3 = await isolatedPool.connect();
     try {
       await c3.query('BEGIN');
@@ -280,10 +307,13 @@ describe('Milestone 1 RLS pool isolation (Test 61) & 6-actor least-privilege bou
       );
       expect(alerts2.rows).toEqual([{ alert_id: ids.alert2Id, cohort_id: ids.cohort2Id }]);
 
-      const enr2 = await c3.query<{ enrollment_id: string }>(
-        'SELECT enrollment_id FROM enrollments',
+      const enr2 = await c3.query<{ enrollment_id: string; cohort_id: string }>(
+        'SELECT enrollment_id, cohort_id FROM enrollments ORDER BY enrollment_id ASC',
       );
-      expect(enr2.rows).toEqual([{ enrollment_id: ids.enr2Id }]);
+      expect(enr2.rows).toEqual([
+        { enrollment_id: ids.enr028Ml201Id, cohort_id: ids.cohort2Id },
+        { enrollment_id: ids.enr027Ml201Id, cohort_id: ids.cohort2Id },
+      ]);
       await c3.query('COMMIT');
     } finally {
       c3.release();
@@ -324,7 +354,7 @@ describe('Milestone 1 RLS pool isolation (Test 61) & 6-actor least-privilege bou
     try {
       await c6.query('BEGIN');
       await setLocalContext(c6, 'instructor', ids.inst01Id);
-      expect((await c6.query('SELECT alert_id FROM alerts')).rows).toHaveLength(1);
+      expect((await c6.query('SELECT alert_id FROM alerts')).rows).toHaveLength(4);
       await c6.query('ROLLBACK');
 
       await c6.query('BEGIN');
@@ -347,10 +377,16 @@ describe('Milestone 1 RLS pool isolation (Test 61) & 6-actor least-privilege bou
       expect(
         (await client.query<{ account_id: string }>('SELECT account_id FROM accounts')).rows,
       ).toEqual([{ account_id: ids.l027Id }]);
-      expect(
-        (await client.query<{ enrollment_id: string }>('SELECT enrollment_id FROM enrollments'))
-          .rows,
-      ).toEqual([{ enrollment_id: ids.enr1Id }]);
+
+      const ownEnrollments = (
+        await client.query<{ enrollment_id: string }>(
+          'SELECT enrollment_id FROM enrollments ORDER BY enrollment_id ASC',
+        )
+      ).rows.map((r) => r.enrollment_id);
+      expect(ownEnrollments).toEqual([ids.enr027Ai101Id, ids.enr027Ml201Id]);
+      expect(ownEnrollments).not.toContain(ids.enr028Ai101Id);
+      expect(ownEnrollments).not.toContain(ids.enr028Ml201Id);
+
       expect(
         (await client.query<{ session_id: string }>('SELECT session_id FROM sessions')).rows,
       ).toEqual([{ session_id: ids.session1Id }]);
@@ -358,23 +394,27 @@ describe('Milestone 1 RLS pool isolation (Test 61) & 6-actor least-privilege bou
         (await client.query<{ account_id: string }>('SELECT account_id FROM account_pii')).rows,
       ).toEqual([{ account_id: ids.l027Id }]);
       expect(
-        (await client.query<{ course_id: string }>('SELECT course_id FROM courses')).rows,
-      ).toEqual([{ course_id: ids.course1Id }]);
+        (
+          await client.query<{ course_id: string }>(
+            'SELECT course_id FROM courses ORDER BY course_id ASC',
+          )
+        ).rows,
+      ).toEqual([{ course_id: ids.course1Id }, { course_id: ids.course2Id }]);
       expect((await client.query('SELECT enrollment_id FROM lesson_progress')).rows).toEqual([
-        { enrollment_id: ids.enr1Id },
+        { enrollment_id: ids.enr027Ai101Id },
       ]);
       expect((await client.query('SELECT enrollment_id FROM course_completion')).rows).toEqual([
-        { enrollment_id: ids.enr1Id },
-      ]);
-      expect((await client.query('SELECT enrollment_id FROM learner_concept_state')).rows).toEqual([
-        { enrollment_id: ids.enr1Id },
+        { enrollment_id: ids.enr027Ai101Id },
       ]);
       expect(
+        (await client.query('SELECT DISTINCT enrollment_id FROM learner_concept_state')).rows,
+      ).toEqual([{ enrollment_id: ids.enr027Ai101Id }]);
+      expect(
         (await client.query('SELECT enrollment_id FROM learner_engagement_state')).rows,
-      ).toEqual([{ enrollment_id: ids.enr1Id }]);
-      expect((await client.query('SELECT enrollment_id FROM item_responses')).rows).toEqual([
-        { enrollment_id: ids.enr1Id },
-      ]);
+      ).toEqual([{ enrollment_id: ids.enr027Ai101Id }]);
+      expect(
+        (await client.query('SELECT DISTINCT enrollment_id FROM item_responses')).rows,
+      ).toEqual([{ enrollment_id: ids.enr027Ai101Id }]);
 
       // Forbidden tables return 0 rows
       expect((await client.query('SELECT alert_id FROM alerts')).rows).toEqual([]);
@@ -388,7 +428,7 @@ describe('Milestone 1 RLS pool isolation (Test 61) & 6-actor least-privilege bou
       await client.query(
         `INSERT INTO activity_owner (learner_account_id, enrollment_id, session_id, tab_id, expires_at)
          VALUES ($1, $2, $3, 'tab_1', NOW() + interval '90 seconds')`,
-        [ids.l027Id, ids.enr1Id, ids.session1Id],
+        [ids.l027Id, ids.enr027Ai101Id, ids.session1Id],
       );
       await client.query(
         `INSERT INTO activity_intervals (
@@ -399,7 +439,7 @@ describe('Milestone 1 RLS pool isolation (Test 61) & 6-actor least-privilege bou
            tstzrange('2026-12-19T11:00:00Z', '2026-12-19T11:00:30Z', '[)'),
            30, 'verified_interaction'
          )`,
-        [ids.l027Id, ids.enr1Id, ids.session1Id],
+        [ids.l027Id, ids.enr027Ai101Id, ids.session1Id],
       );
 
       // Cannot bind activity_owner to L028's enrollment or mutate grades/completions/alerts
@@ -408,7 +448,7 @@ describe('Milestone 1 RLS pool isolation (Test 61) & 6-actor least-privilege bou
         client.query(
           `INSERT INTO activity_owner (learner_account_id, enrollment_id, session_id, tab_id, expires_at)
            VALUES ($1, $2, $3, 'tab_evil', NOW() + interval '90 seconds')`,
-          [ids.l027Id, ids.enr2Id, ids.session1Id],
+          [ids.l027Id, ids.enr028Ml201Id, ids.session1Id],
         ),
       );
       await client.query('ROLLBACK TO SAVEPOINT sp_l_act');
@@ -420,7 +460,7 @@ describe('Milestone 1 RLS pool isolation (Test 61) & 6-actor least-privilege bou
              attempt_pk, enrollment_id, item_id, response_revision,
              is_correct, session_id, source_event_pk, occurred_at
            ) VALUES ($1, $2, $3, 99, TRUE, 'S1', $4, NOW())`,
-          [ids.attempt1Id, ids.enr1Id, ids.item1Id, randomUUID()],
+          [ids.attempt1Id, ids.enr027Ai101Id, ids.item1Id, randomUUID()],
         ),
       );
       await client.query('ROLLBACK TO SAVEPOINT sp_l_resp');
@@ -430,7 +470,7 @@ describe('Milestone 1 RLS pool isolation (Test 61) & 6-actor least-privilege bou
         client.query(
           `INSERT INTO course_completion (enrollment_id, requirement_version, status)
            VALUES ($1, 99, 'completed')`,
-          [ids.enr1Id],
+          [ids.enr027Ai101Id],
         ),
       );
       await client.query('ROLLBACK TO SAVEPOINT sp_l_comp');
@@ -442,7 +482,7 @@ describe('Milestone 1 RLS pool isolation (Test 61) & 6-actor least-privilege bou
              cohort_id, enrollment_id, concept_id, detection_type,
              severity, summary_text, uncertainty_note
            ) VALUES ($1, $2, $3, 'conceptual_gap', 'low', 'x', 'y')`,
-          [ids.cohort1Id, ids.enr1Id, ids.concept1Id],
+          [ids.cohort1Id, ids.enr027Ai101Id, ids.concept1Id],
         ),
       );
       await client.query('ROLLBACK TO SAVEPOINT sp_l_alert');
@@ -453,16 +493,22 @@ describe('Milestone 1 RLS pool isolation (Test 61) & 6-actor least-privilege bou
     await withRollbackTx(client, async () => {
       await setLocalContext(client, 'instructor', ids.inst01Id);
 
-      // Sees Cohort 1 rows only
-      expect((await client.query('SELECT alert_id FROM alerts')).rows).toEqual([
-        { alert_id: ids.alert1Id },
-      ]);
-      expect((await client.query('SELECT enrollment_id FROM enrollments')).rows).toEqual([
-        { enrollment_id: ids.enr1Id },
-      ]);
-      expect((await client.query('SELECT cohort_id FROM cohort_item_statistics')).rows).toEqual([
-        { cohort_id: ids.cohort1Id },
-      ]);
+      // Sees Cohort 1 rows only (100 AI101 enrollments, 4 AI101 alerts)
+      const instAlerts = (
+        await client.query<{ alert_id: string }>(
+          'SELECT alert_id FROM alerts ORDER BY alert_id ASC',
+        )
+      ).rows.map((r) => r.alert_id);
+      expect(instAlerts).toEqual(ids.cohort1AlertIds);
+
+      const instEnrollments = (
+        await client.query<{ cohort_id: string }>('SELECT DISTINCT cohort_id FROM enrollments')
+      ).rows;
+      expect(instEnrollments).toEqual([{ cohort_id: ids.cohort1Id }]);
+
+      expect(
+        (await client.query('SELECT DISTINCT cohort_id FROM cohort_item_statistics')).rows,
+      ).toEqual([{ cohort_id: ids.cohort1Id }]);
       expect((await client.query('SELECT intervention_id FROM interventions')).rows).toEqual([
         { intervention_id: ids.intervention1Id },
       ]);
@@ -521,7 +567,7 @@ describe('Milestone 1 RLS pool isolation (Test 61) & 6-actor least-privilege bou
         client.query(
           `INSERT INTO processing_jobs (processing_key, job_type, enrollment_id, actor_account_id)
            VALUES ($1, 'process_event', $2, $3)`,
-          [`test:evil:${randomUUID()}`, ids.enr1Id, ids.inst01Id],
+          [`test:evil:${randomUUID()}`, ids.enr027Ai101Id, ids.inst01Id],
         ),
       );
       await client.query('ROLLBACK TO SAVEPOINT sp_inst_job_evil');
@@ -539,16 +585,17 @@ describe('Milestone 1 RLS pool isolation (Test 61) & 6-actor least-privilege bou
     await withRollbackTx(client, async () => {
       // 1. LMS service boundary: sees Course 1 only, blocked from Course 2, LMS-02 nonces, alerts, sessions, PII
       await setLocalContext(client, 'lms_service', ids.lms01Id, 'LMS-01');
-      expect((await client.query('SELECT enrollment_id FROM enrollments')).rows).toEqual([
-        { enrollment_id: ids.enr1Id },
-      ]);
+      const lmsCohorts = (
+        await client.query<{ cohort_id: string }>('SELECT DISTINCT cohort_id FROM enrollments')
+      ).rows;
+      expect(lmsCohorts).toEqual([{ cohort_id: ids.cohort1Id }]);
       expect((await client.query('SELECT course_id FROM courses')).rows).toEqual([
         { course_id: ids.course1Id },
       ]);
       expect((await client.query('SELECT source_id FROM lms_nonces')).rows).toEqual([
         { source_id: 'LMS-01' },
       ]);
-      expect((await client.query('SELECT source_id FROM learning_events')).rows).toEqual([
+      expect((await client.query('SELECT DISTINCT source_id FROM learning_events')).rows).toEqual([
         { source_id: 'LMS-01' },
       ]);
       expect((await client.query('SELECT alert_id FROM alerts')).rows).toEqual([]);
@@ -568,7 +615,7 @@ describe('Milestone 1 RLS pool isolation (Test 61) & 6-actor least-privilege bou
          RETURNING event_pk`,
         [
           `evt_sec_${randomUUID()}`,
-          ids.enr1Id,
+          ids.enr027Ai101Id,
           createHash('sha256').update('{"q":"Q045"}').digest(),
         ],
       );
@@ -611,14 +658,21 @@ describe('Milestone 1 RLS pool isolation (Test 61) & 6-actor least-privilege bou
 
       // 3. Academic Reviewer boundary: scoped Cohort 1 reads + cohort_item_statistics update; grades read-only
       await setLocalContext(client, 'academic_reviewer', ids.reviewerId);
-      expect((await client.query('SELECT enrollment_id FROM enrollments')).rows).toEqual([
-        { enrollment_id: ids.enr1Id },
+      expect((await client.query('SELECT DISTINCT cohort_id FROM enrollments')).rows).toEqual([
+        { cohort_id: ids.cohort1Id },
       ]);
-      expect((await client.query('SELECT alert_id FROM alerts')).rows).toEqual([
-        { alert_id: ids.alert1Id },
-      ]);
-      expect((await client.query('SELECT response_pk FROM item_responses')).rows).toHaveLength(1);
-      expect((await client.query('SELECT event_pk FROM learning_events')).rows).toHaveLength(2);
+      const revAlertIds = (
+        await client.query<{ alert_id: string }>(
+          'SELECT alert_id FROM alerts ORDER BY alert_id ASC',
+        )
+      ).rows.map((r) => r.alert_id);
+      expect(revAlertIds).toEqual(ids.cohort1AlertIds);
+      expect(
+        (await client.query('SELECT response_pk FROM item_responses')).rows.length,
+      ).toBeGreaterThanOrEqual(26);
+      expect(
+        (await client.query('SELECT event_pk FROM learning_events')).rows.length,
+      ).toBeGreaterThanOrEqual(26);
       expect((await client.query('SELECT audit_id FROM audit_logs')).rows).not.toEqual([]);
       expect((await client.query('SELECT account_id FROM account_pii')).rows).toEqual([]);
       expect((await client.query('SELECT session_id FROM sessions')).rows).toEqual([]);
@@ -627,7 +681,7 @@ describe('Milestone 1 RLS pool isolation (Test 61) & 6-actor least-privilege bou
         `UPDATE cohort_item_statistics SET cleared_by_reviewer = TRUE WHERE cohort_id = $1`,
         [ids.cohort1Id],
       );
-      expect(revStatUpd.rowCount).toBe(1);
+      expect(revStatUpd.rowCount).toBeGreaterThanOrEqual(1);
 
       await client.query('SAVEPOINT sp_ar_grade');
       await expectRlsDenied(() =>
@@ -636,7 +690,7 @@ describe('Milestone 1 RLS pool isolation (Test 61) & 6-actor least-privilege bou
              attempt_pk, enrollment_id, item_id, response_revision,
              is_correct, session_id, source_event_pk, occurred_at
            ) VALUES ($1, $2, $3, 2, TRUE, 'S1', $4, NOW())`,
-          [ids.attempt1Id, ids.enr1Id, ids.item1Id, eventPk],
+          [ids.attempt1Id, ids.enr027Ai101Id, ids.item1Id, eventPk],
         ),
       );
       await client.query('ROLLBACK TO SAVEPOINT sp_ar_grade');
@@ -668,10 +722,10 @@ describe('Milestone 1 RLS pool isolation (Test 61) & 6-actor least-privilege bou
       await setLocalContext(client, 'auth_bootstrap');
       expect(
         (await client.query('SELECT account_id FROM accounts')).rows.length,
-      ).toBeGreaterThanOrEqual(12);
+      ).toBeGreaterThanOrEqual(110);
       expect(
         (await client.query('SELECT grant_id FROM grants')).rows.length,
-      ).toBeGreaterThanOrEqual(12);
+      ).toBeGreaterThanOrEqual(110);
       expect(
         (await client.query('SELECT session_id FROM sessions')).rows.length,
       ).toBeGreaterThanOrEqual(2);

@@ -20,6 +20,10 @@
     "test:integration": "vitest run --config vitest.integration.config.ts",
     "test:security": "vitest run --config vitest.security.config.ts",
     "test:e2e": "node -e \"if (require('node:fs').existsSync('playwright.config.ts') === false) { console.error('E2E tests not configured yet (Milestone 4)'); process.exit(1); }\" && npx --no-install playwright test --config playwright.config.ts",
+    "certs:gen": "node scripts/gen-local-certs.mjs",
+    "db:migrate": "node scripts/migrate.mjs --verify-roles",
+    "db:seed": "node scripts/seed-demo.mjs",
+    "db:reset": "node scripts/seed-demo.mjs --reset",
     "ci": "node scripts/ci-local.mjs"
   },
   "devDependencies": {

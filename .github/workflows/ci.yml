@@ -164,6 +164,7 @@ jobs:
           {
             echo "ADMIN_DATABASE_URL=postgres://postgres@127.0.0.1:5432/learntrace"
             echo "MIGRATOR_DATABASE_URL=postgres://learntrace_migrator:${MIG_PW}@127.0.0.1:5432/learntrace"
+            echo "DEMO_SEED_DATABASE_URL=postgres://learntrace_migrator:${MIG_PW}@127.0.0.1:5432/learntrace"
             echo "DATABASE_URL=postgres://learntrace_app:${APP_PW}@127.0.0.1:5432/learntrace"
             echo "APP_ENV=test"
             echo "HOST=127.0.0.1"
@@ -181,8 +182,14 @@ jobs:
       - name: Verify migration idempotency on clean re-run
         run: node scripts/migrate.mjs --verify-roles
 
-      - name: Apply CI baseline database seeds as learntrace_migrator
-        run: node scripts/seed-db.mjs
+      - name: Apply database seeds and verify clean-reset idempotency
+        run: |
+          set -euo pipefail
+          node scripts/seed-db.mjs
+          if [ -f scripts/seed-demo.mjs ]; then
+            node scripts/seed-demo.mjs --reset
+            node scripts/seed-demo.mjs
+          fi
 
       - name: Run integration tests strictly as learntrace_app
         run: |

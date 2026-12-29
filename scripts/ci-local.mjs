@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -170,7 +171,35 @@ async function waitForPostgres(dockerRunner, containerName, port, adminUrl) {
   );
 }
 
-function buildAppRuntimeEnv(baseEnv, databaseUrl) {
+function buildSeedEnv(baseEnv, migratorUrl, totpKey) {
+  return {
+    ...baseEnv,
+    MIGRATOR_DATABASE_URL: migratorUrl,
+    DEMO_SEED_DATABASE_URL: migratorUrl,
+    APP_ENV: baseEnv.APP_ENV || 'test',
+    DEMO_TOTP_ENCRYPTION_KEY: totpKey,
+  };
+}
+
+function runSeedPhase(seedEnv) {
+  runNodeScript(
+    'Apply database seeds (as learntrace_migrator)',
+    'scripts/seed-db.mjs',
+    [],
+    seedEnv,
+  );
+  if (existsSync(path.join(REPO_ROOT, 'scripts', 'seed-demo.mjs'))) {
+    runNodeScript(
+      'Verify seed-demo clean reset idempotency (--reset)',
+      'scripts/seed-demo.mjs',
+      ['--reset'],
+      seedEnv,
+    );
+    runNodeScript('Verify seed-demo re-run idempotency', 'scripts/seed-demo.mjs', [], seedEnv);
+  }
+}
+
+function buildAppRuntimeEnv(baseEnv, databaseUrl, totpKey) {
   const parsed = parsePgUrl(databaseUrl, 'DATABASE_URL');
   if (parsed.username !== 'learntrace_app') {
     throw new Error(
@@ -187,8 +216,7 @@ function buildAppRuntimeEnv(baseEnv, databaseUrl) {
   runtimeEnv.DATABASE_URL = databaseUrl;
   runtimeEnv.APP_ENV = runtimeEnv.APP_ENV || 'test';
   runtimeEnv.HOST = runtimeEnv.HOST || '127.0.0.1';
-  runtimeEnv.DEMO_TOTP_ENCRYPTION_KEY =
-    runtimeEnv.DEMO_TOTP_ENCRYPTION_KEY || randomBytes(32).toString('hex');
+  runtimeEnv.DEMO_TOTP_ENCRYPTION_KEY = totpKey;
   runtimeEnv.LMS_HMAC_SECRET_LMS01 =
     runtimeEnv.LMS_HMAC_SECRET_LMS01 || randomBytes(24).toString('hex');
   runtimeEnv.SESSION_HASH_PEPPER =
@@ -202,6 +230,8 @@ async function runDatabaseGates({ withDb, skipDb }) {
     console.log('\n==> Skipping database gates (--skip-db explicitly set).');
     return;
   }
+
+  const ephemeralTotpKey = process.env.DEMO_TOTP_ENCRYPTION_KEY || randomBytes(32).toString('hex');
 
   const hasProvidedDb = Boolean(process.env.DATABASE_URL && process.env.MIGRATOR_DATABASE_URL);
   if (hasProvidedDb) {
@@ -218,9 +248,11 @@ async function runDatabaseGates({ withDb, skipDb }) {
     runNodeScript('Verify migration idempotency (re-run)', 'scripts/migrate.mjs', [
       '--verify-roles',
     ]);
-    runNodeScript('Apply database seeds (as learntrace_migrator)', 'scripts/seed-db.mjs');
 
-    const appEnv = buildAppRuntimeEnv(process.env, process.env.DATABASE_URL);
+    const seedEnv = buildSeedEnv(process.env, process.env.MIGRATOR_DATABASE_URL, ephemeralTotpKey);
+    runSeedPhase(seedEnv);
+
+    const appEnv = buildAppRuntimeEnv(process.env, process.env.DATABASE_URL, ephemeralTotpKey);
     runNpmStep('Run integration tests (as learntrace_app)', ['run', 'test:integration'], appEnv);
     runNpmStep('Run security tests (as learntrace_app)', ['run', 'test:security'], appEnv);
     return;
@@ -303,14 +335,10 @@ async function runDatabaseGates({ withDb, skipDb }) {
       ['--verify-roles'],
       migrationEnv,
     );
-    runNodeScript(
-      'Apply database seeds (as learntrace_migrator)',
-      'scripts/seed-db.mjs',
-      [],
-      migrationEnv,
-    );
+    const seedEnv = buildSeedEnv(migrationEnv, migratorUrl, ephemeralTotpKey);
+    runSeedPhase(seedEnv);
 
-    const appEnv = buildAppRuntimeEnv(process.env, appUrl);
+    const appEnv = buildAppRuntimeEnv(process.env, appUrl, ephemeralTotpKey);
     runNpmStep(
       'Run integration tests (strictly as learntrace_app)',
       ['run', 'test:integration'],
