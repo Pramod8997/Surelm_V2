@@ -220,6 +220,7 @@ export async function seedDemoDatabase({
     { alias: 'INST01', password: 'Demo!Inst01#2026', role: 'instructor' },
     { alias: 'INST02', password: 'Demo!Inst02#2026', role: 'instructor' },
     { alias: 'L027', password: 'Demo!Learner027#2026', role: 'learner' },
+    { alias: 'OPS01', password: 'Demo!Ops01#2026', role: 'operator' },
   ];
 
   const demoSecrets = new Map();
@@ -262,7 +263,7 @@ export async function seedDemoDatabase({
       [IDS.coOwner, 'sub_co_owner', 'CO_OWNER', 'human', null],
       [IDS.rev01, 'sub_rev01', 'REV01', 'human', null],
       [IDS.lms01, 'sub_lms01', 'LMS-01', 'service', null],
-      [IDS.ops01, 'sub_ops01', 'OPS01', 'human', null],
+      [IDS.ops01, 'sub_ops01', 'OPS01', 'human', demoSecrets.get('OPS01')],
       [IDS.lms02, 'sub_lms02', 'LMS-02', 'service', null],
       [IDS.instRevoked, 'sub_inst_revoked', 'INST_REVOKED', 'human', null],
       [IDS.instExpired, 'sub_inst_expired', 'INST_EXPIRED', 'human', null],

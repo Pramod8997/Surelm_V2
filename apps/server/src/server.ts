@@ -1,19 +1,20 @@
 import { buildApp } from './app.js';
 import { parseServerConfig } from './config/env.js';
+import { closePools, createPools } from './db/pools.js';
 
 async function main(): Promise<void> {
   const config = parseServerConfig(process.env);
+  const pools = createPools(config.databaseUrl);
   const app = await buildApp({
     logger: config.appEnv !== 'test',
-    appEnv: config.appEnv,
-    dockerLoopbackPublish: config.dockerLoopbackPublish,
-    tlsCertPath: config.tlsCertPath,
-    tlsKeyPath: config.tlsKeyPath,
+    config,
+    pools,
   });
 
   const shutdown = async (signal: string): Promise<void> => {
     app.log.info({ signal }, 'Shutting down server');
     await app.close();
+    await closePools(pools);
     process.exit(0);
   };
 

@@ -388,8 +388,13 @@ describe('Milestone 1 RLS pool isolation (Test 61) & 6-actor least-privilege bou
       expect(ownEnrollments).not.toContain(ids.enr028Ml201Id);
 
       expect(
-        (await client.query<{ session_id: string }>('SELECT session_id FROM sessions')).rows,
-      ).toEqual([{ session_id: ids.session1Id }]);
+        (await client.query<{ account_id: string }>('SELECT DISTINCT account_id FROM sessions'))
+          .rows,
+      ).toEqual([{ account_id: ids.l027Id }]);
+      const l027Sessions = (
+        await client.query<{ session_id: string }>('SELECT session_id FROM sessions')
+      ).rows.map((r) => r.session_id);
+      expect(l027Sessions).toContain(ids.session1Id);
       expect(
         (await client.query<{ account_id: string }>('SELECT account_id FROM account_pii')).rows,
       ).toEqual([{ account_id: ids.l027Id }]);

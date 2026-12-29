@@ -1,13 +1,19 @@
+import { randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import type * as http from 'node:http';
 import type * as https from 'node:https';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import fastifyCookie from '@fastify/cookie';
 import helmet from '@fastify/helmet';
+import fastifyRateLimit from '@fastify/rate-limit';
 import fastifyStatic from '@fastify/static';
-import type { AppEnv, ErrorEnvelope } from '@learntrace/shared';
+import { API_LIMITS, type AppEnv, type ErrorEnvelope } from '@learntrace/shared';
 import Fastify, { type FastifyInstance } from 'fastify';
+import type { ServerConfig } from './config/env.js';
+import type { DbPools } from './db/pools.js';
+import { registerAuthRoutes } from './modules/authz/routes.js';
 
 const LOOPBACK_HOST_HEADER_RE = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::(\d{1,5}))?$/i;
 
@@ -20,11 +26,71 @@ export type AppInstance = FastifyInstance<http.Server> | FastifyInstance<https.S
 
 export interface BuildAppOptions {
   readonly logger?: boolean;
+  readonly config?: ServerConfig;
   readonly appEnv?: AppEnv;
   readonly dockerLoopbackPublish?: string;
   readonly tlsCertPath?: string;
   readonly tlsKeyPath?: string;
   readonly webDistDir?: string;
+  readonly pools?: DbPools;
+  readonly demoTotpEncryptionKey?: string;
+  readonly sessionHashPepper?: string;
+}
+
+export class HttpStatusError extends Error {
+  readonly statusCode: number;
+  readonly code: string;
+
+  constructor(statusCode: number, code: string, message: string) {
+    super(message);
+    this.statusCode = statusCode;
+    this.code = code;
+  }
+}
+
+/**
+ * Validates a sort query parameter against a static allowlist to prevent SQL injection.
+ */
+export function parseSortParam<T extends string>(
+  rawSort: string | undefined,
+  allowedKeys: readonly T[],
+  defaultKey: T,
+): T {
+  if (rawSort === undefined || rawSort === '') {
+    return defaultKey;
+  }
+  if ((allowedKeys as readonly string[]).includes(rawSort)) {
+    return rawSort as T;
+  }
+  throw new HttpStatusError(400, 'INVALID_SORT_PARAM', 'Invalid sort parameter.');
+}
+
+/**
+ * Computes the nesting depth of a parsed JSON value, short-circuiting past maxDepth.
+ */
+export function exceedsJsonDepth(value: unknown, maxDepth: number): boolean {
+  const stack: Array<{ node: unknown; depth: number }> = [{ node: value, depth: 0 }];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (!current) {
+      continue;
+    }
+    if (current.depth > maxDepth) {
+      return true;
+    }
+    if (typeof current.node === 'object' && current.node !== null) {
+      if (Array.isArray(current.node)) {
+        for (const item of current.node) {
+          stack.push({ node: item, depth: current.depth + 1 });
+        }
+      } else {
+        for (const val of Object.values(current.node)) {
+          stack.push({ node: val, depth: current.depth + 1 });
+        }
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -57,8 +123,19 @@ function directoryExists(dirPath: string): boolean {
 async function configureApp<TServer extends http.Server | https.Server>(
   app: FastifyInstance<TServer>,
   options: BuildAppOptions,
+  tlsEnabled: boolean,
 ): Promise<FastifyInstance<TServer>> {
-  if (options.appEnv === 'local_demo' && options.dockerLoopbackPublish === '127.0.0.1') {
+  const appEnv = options.appEnv ?? options.config?.appEnv ?? 'test';
+  const dockerLoopbackPublish =
+    options.dockerLoopbackPublish ?? options.config?.dockerLoopbackPublish;
+  const demoTotpEncryptionKey =
+    options.demoTotpEncryptionKey ?? options.config?.demoTotpEncryptionKey;
+  const sessionHashPepper =
+    options.sessionHashPepper ??
+    options.config?.sessionHashPepper ??
+    randomBytes(32).toString('hex');
+
+  if (appEnv === 'local_demo' && dockerLoopbackPublish === '127.0.0.1') {
     app.addHook('onRequest', async (request, reply) => {
       if (!isLoopbackHostHeader(request.headers.host)) {
         const envelope: ErrorEnvelope = {
@@ -74,6 +151,11 @@ async function configureApp<TServer extends http.Server | https.Server>(
     });
   }
 
+  await app.register(fastifyCookie);
+  await app.register(fastifyRateLimit, {
+    global: false,
+  });
+
   await app.register(helmet, {
     contentSecurityPolicy: {
       useDefaults: false,
@@ -88,6 +170,23 @@ async function configureApp<TServer extends http.Server | https.Server>(
         upgradeInsecureRequests: [],
       },
     },
+  });
+
+  app.addHook('preValidation', async (request, reply) => {
+    if (
+      request.body !== undefined &&
+      exceedsJsonDepth(request.body, API_LIMITS.maxJsonNestingDepth)
+    ) {
+      const envelope: ErrorEnvelope = {
+        error: {
+          code: 'INVALID_JSON_DEPTH',
+          message: 'JSON payload exceeds maximum nesting depth.',
+          request_id: request.id,
+          invalid_fields: [],
+        },
+      };
+      return reply.status(400).send(envelope);
+    }
   });
 
   app.addHook('onSend', async (_request, reply, payload) => {
@@ -112,7 +211,10 @@ async function configureApp<TServer extends http.Server | https.Server>(
     const urlPath = request.url.split('?')[0] ?? request.url;
     const isGetOrHead = request.method === 'GET' || request.method === 'HEAD';
     const isApiOrHealthRoute =
-      urlPath === '/api' || urlPath.startsWith('/api/') || urlPath === '/healthz';
+      urlPath === '/api' ||
+      urlPath.startsWith('/api/') ||
+      urlPath === '/healthz' ||
+      urlPath === '/readyz';
 
     if (hasWebDist && hasIndexHtml && isGetOrHead && !isApiOrHealthRoute) {
       return reply.sendFile('index.html');
@@ -130,6 +232,18 @@ async function configureApp<TServer extends http.Server | https.Server>(
   });
 
   app.setErrorHandler((error, request, reply) => {
+    if (error instanceof HttpStatusError) {
+      const envelope: ErrorEnvelope = {
+        error: {
+          code: error.code,
+          message: error.message,
+          request_id: request.id,
+          invalid_fields: [],
+        },
+      };
+      return reply.status(error.statusCode).send(envelope);
+    }
+
     const statusCode =
       typeof error === 'object' &&
       error !== null &&
@@ -140,10 +254,26 @@ async function configureApp<TServer extends http.Server | https.Server>(
         ? error.statusCode
         : 500;
 
+    let code = statusCode >= 500 ? 'INTERNAL_ERROR' : 'BAD_REQUEST';
+    let message = statusCode >= 500 ? 'An unexpected error occurred.' : 'Request rejected.';
+
+    if (statusCode === 413) {
+      code = 'PAYLOAD_TOO_LARGE';
+      message = 'Request payload exceeds maximum allowed size.';
+    } else if (
+      typeof error === 'object' &&
+      error !== null &&
+      'validation' in error &&
+      Array.isArray(error.validation)
+    ) {
+      code = 'VALIDATION_ERROR';
+      message = 'Request validation failed.';
+    }
+
     const envelope: ErrorEnvelope = {
       error: {
-        code: statusCode >= 500 ? 'INTERNAL_ERROR' : 'BAD_REQUEST',
-        message: statusCode >= 500 ? 'An unexpected error occurred.' : 'Request rejected.',
+        code,
+        message,
         request_id: request.id,
         invalid_fields: [],
       },
@@ -154,21 +284,65 @@ async function configureApp<TServer extends http.Server | https.Server>(
 
   app.get('/healthz', async () => ({ status: 'ok' }));
 
+  app.get('/readyz', async (request, reply) => {
+    if (!options.pools) {
+      const envelope: ErrorEnvelope = {
+        error: {
+          code: 'SERVICE_UNAVAILABLE',
+          message: 'Database pools are not configured.',
+          request_id: request.id,
+          invalid_fields: [],
+        },
+      };
+      return reply.status(503).send(envelope);
+    }
+
+    try {
+      await options.pools.interactiveReads.query('SELECT 1');
+      return { status: 'ready' };
+    } catch {
+      const envelope: ErrorEnvelope = {
+        error: {
+          code: 'SERVICE_UNAVAILABLE',
+          message: 'Database is unavailable.',
+          request_id: request.id,
+          invalid_fields: [],
+        },
+      };
+      return reply.status(503).send(envelope);
+    }
+  });
+
+  if (options.pools) {
+    registerAuthRoutes(app, {
+      appEnv,
+      pools: options.pools,
+      demoTotpEncryptionKey,
+      sessionHashPepper,
+      tlsEnabled,
+    });
+  }
+
   return app;
 }
 
 /**
- * Builds the Fastify HTTP/HTTPS application with security headers, optional TLS, and SPA serving.
+ * Builds the Fastify HTTP/HTTPS application with security headers, optional TLS,
+ * partitioned DB pools, authz routes, and SPA serving.
  */
 export async function buildApp(options: BuildAppOptions = {}): Promise<AppInstance> {
-  const hasCertPath = options.tlsCertPath !== undefined;
-  const hasKeyPath = options.tlsKeyPath !== undefined;
+  const tlsCertPath = options.tlsCertPath ?? options.config?.tlsCertPath;
+  const tlsKeyPath = options.tlsKeyPath ?? options.config?.tlsKeyPath;
+  const hasCertPath = tlsCertPath !== undefined;
+  const hasKeyPath = tlsKeyPath !== undefined;
   if (hasCertPath !== hasKeyPath) {
     throw new Error('Both tlsCertPath and tlsKeyPath must be provided together');
   }
 
   const baseOptions = {
     logger: options.logger ?? false,
+    bodyLimit: API_LIMITS.maxEventBodyBytes,
+    genReqId: () => randomUUID(),
     ajv: {
       customOptions: {
         removeAdditional: false,
@@ -177,18 +351,15 @@ export async function buildApp(options: BuildAppOptions = {}): Promise<AppInstan
     },
   };
 
-  if (options.tlsCertPath !== undefined && options.tlsKeyPath !== undefined) {
-    const [cert, key] = await Promise.all([
-      readFile(options.tlsCertPath),
-      readFile(options.tlsKeyPath),
-    ]);
+  if (tlsCertPath !== undefined && tlsKeyPath !== undefined) {
+    const [cert, key] = await Promise.all([readFile(tlsCertPath), readFile(tlsKeyPath)]);
     const httpsApp = Fastify({
       ...baseOptions,
       https: { cert, key },
     });
-    return configureApp(httpsApp, options);
+    return configureApp(httpsApp, options, true);
   }
 
   const httpApp = Fastify(baseOptions);
-  return configureApp(httpApp, options);
+  return configureApp(httpApp, options, false);
 }
