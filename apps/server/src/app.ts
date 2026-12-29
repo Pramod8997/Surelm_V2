@@ -15,6 +15,7 @@ import type { ServerConfig } from './config/env.js';
 import type { DbPools } from './db/pools.js';
 import { registerActivityRoutes } from './modules/activity/routes.js';
 import { registerAuthRoutes } from './modules/authz/routes.js';
+import { registerCompletionRoutes } from './modules/completion/routes.js';
 import { registerIngestionRoutes } from './modules/ingestion/routes.js';
 
 const LOOPBACK_HOST_HEADER_RE = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::(\d{1,5}))?$/i;
@@ -325,6 +326,10 @@ async function configureApp<TServer extends http.Server | https.Server>(
       tlsEnabled,
     });
     await registerActivityRoutes(app, {
+      pools: options.pools,
+      auth,
+    });
+    await registerCompletionRoutes(app, {
       pools: options.pools,
       auth,
     });

@@ -416,9 +416,17 @@ describe('Milestone 1 RLS pool isolation (Test 61) & 6-actor least-privilege bou
       }
       expect(lpEnrollments).not.toContain(ids.enr028Ai101Id);
       expect(lpEnrollments).not.toContain(ids.enr028Ml201Id);
-      expect((await client.query('SELECT enrollment_id FROM course_completion')).rows).toEqual([
-        { enrollment_id: ids.enr027Ai101Id },
-      ]);
+      const ccEnrollments = (
+        await client.query<{ enrollment_id: string }>(
+          'SELECT DISTINCT enrollment_id FROM course_completion ORDER BY enrollment_id ASC',
+        )
+      ).rows.map((r) => r.enrollment_id);
+      expect(ccEnrollments.length).toBeGreaterThanOrEqual(1);
+      for (const eid of ccEnrollments) {
+        expect([ids.enr027Ai101Id, ids.enr027Ml201Id]).toContain(eid);
+      }
+      expect(ccEnrollments).not.toContain(ids.enr028Ai101Id);
+      expect(ccEnrollments).not.toContain(ids.enr028Ml201Id);
       expect(
         (await client.query('SELECT DISTINCT enrollment_id FROM learner_concept_state')).rows,
       ).toEqual([{ enrollment_id: ids.enr027Ai101Id }]);

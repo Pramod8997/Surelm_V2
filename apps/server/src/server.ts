@@ -1,6 +1,7 @@
 import { buildApp } from './app.js';
 import { parseServerConfig } from './config/env.js';
 import { closePools, createPools } from './db/pools.js';
+import { startWorkerLoop } from './worker/loop.js';
 
 async function main(): Promise<void> {
   const config = parseServerConfig(process.env);
@@ -10,9 +11,11 @@ async function main(): Promise<void> {
     config,
     pools,
   });
+  const workerLoop = startWorkerLoop(pools);
 
   const shutdown = async (signal: string): Promise<void> => {
     app.log.info({ signal }, 'Shutting down server');
+    await workerLoop.stop();
     await app.close();
     await closePools(pools);
     process.exit(0);
