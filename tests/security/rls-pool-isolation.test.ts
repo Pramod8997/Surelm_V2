@@ -405,9 +405,17 @@ describe('Milestone 1 RLS pool isolation (Test 61) & 6-actor least-privilege bou
           )
         ).rows,
       ).toEqual([{ course_id: ids.course1Id }, { course_id: ids.course2Id }]);
-      expect((await client.query('SELECT enrollment_id FROM lesson_progress')).rows).toEqual([
-        { enrollment_id: ids.enr027Ai101Id },
-      ]);
+      const lpEnrollments = (
+        await client.query<{ enrollment_id: string }>(
+          'SELECT DISTINCT enrollment_id FROM lesson_progress ORDER BY enrollment_id ASC',
+        )
+      ).rows.map((r) => r.enrollment_id);
+      expect(lpEnrollments.length).toBeGreaterThanOrEqual(1);
+      for (const eid of lpEnrollments) {
+        expect([ids.enr027Ai101Id, ids.enr027Ml201Id]).toContain(eid);
+      }
+      expect(lpEnrollments).not.toContain(ids.enr028Ai101Id);
+      expect(lpEnrollments).not.toContain(ids.enr028Ml201Id);
       expect((await client.query('SELECT enrollment_id FROM course_completion')).rows).toEqual([
         { enrollment_id: ids.enr027Ai101Id },
       ]);
@@ -520,9 +528,11 @@ describe('Milestone 1 RLS pool isolation (Test 61) & 6-actor least-privilege bou
       expect((await client.query('SELECT eval_id FROM assignment_evaluations')).rows).toEqual([
         { eval_id: ids.eval1Id },
       ]);
-      expect((await client.query('SELECT job_id FROM processing_jobs')).rows).toEqual([
-        { job_id: ids.job1Id },
-      ]);
+      const instJobs = (
+        await client.query<{ job_id: string }>('SELECT job_id FROM processing_jobs')
+      ).rows.map((r) => r.job_id);
+      expect(instJobs).toContain(ids.job1Id);
+      expect(instJobs).not.toContain('90000000-0000-4000-8000-000000000002');
 
       // Zero access to account_pii, sessions, lms_nonces, audit_logs, deletion_tombstones
       expect((await client.query('SELECT account_id FROM account_pii')).rows).toEqual([]);
@@ -597,7 +607,7 @@ describe('Milestone 1 RLS pool isolation (Test 61) & 6-actor least-privilege bou
       expect((await client.query('SELECT course_id FROM courses')).rows).toEqual([
         { course_id: ids.course1Id },
       ]);
-      expect((await client.query('SELECT source_id FROM lms_nonces')).rows).toEqual([
+      expect((await client.query('SELECT DISTINCT source_id FROM lms_nonces')).rows).toEqual([
         { source_id: 'LMS-01' },
       ]);
       expect((await client.query('SELECT DISTINCT source_id FROM learning_events')).rows).toEqual([

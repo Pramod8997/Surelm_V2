@@ -13,7 +13,7 @@ import type { DbPools } from '../../db/pools.js';
 import { withRlsTransaction } from '../../db/rls.js';
 import { recordAuditLog } from './audit.js';
 import { decryptTotpSecret } from './crypto.js';
-import { createAuthMiddleware } from './middleware.js';
+import { createAuthMiddleware, type AuthMiddleware } from './middleware.js';
 import {
   SESSION_COOKIE_NAME,
   createSession,
@@ -114,7 +114,7 @@ function createFailureLimiter() {
 export function registerAuthRoutes<TServer extends http.Server | https.Server>(
   app: FastifyInstance<TServer>,
   options: RegisterAuthRoutesOptions,
-): void {
+): AuthMiddleware<TServer> {
   const { appEnv, pools, demoTotpEncryptionKey, sessionHashPepper, tlsEnabled } = options;
   const auth = createAuthMiddleware<TServer>(pools, sessionHashPepper, tlsEnabled);
   const loginLimiter = createFailureLimiter();
@@ -372,4 +372,6 @@ export function registerAuthRoutes<TServer extends http.Server | https.Server>(
       },
     );
   }
+
+  return auth;
 }

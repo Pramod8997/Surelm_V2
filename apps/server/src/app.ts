@@ -13,7 +13,9 @@ import { API_LIMITS, type AppEnv, type ErrorEnvelope } from '@learntrace/shared'
 import Fastify, { type FastifyInstance } from 'fastify';
 import type { ServerConfig } from './config/env.js';
 import type { DbPools } from './db/pools.js';
+import { registerActivityRoutes } from './modules/activity/routes.js';
 import { registerAuthRoutes } from './modules/authz/routes.js';
+import { registerIngestionRoutes } from './modules/ingestion/routes.js';
 
 const LOOPBACK_HOST_HEADER_RE = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::(\d{1,5}))?$/i;
 
@@ -35,6 +37,7 @@ export interface BuildAppOptions {
   readonly pools?: DbPools;
   readonly demoTotpEncryptionKey?: string;
   readonly sessionHashPepper?: string;
+  readonly lmsSecrets?: Readonly<Record<string, string>>;
 }
 
 export class HttpStatusError extends Error {
@@ -314,12 +317,24 @@ async function configureApp<TServer extends http.Server | https.Server>(
   });
 
   if (options.pools) {
-    registerAuthRoutes(app, {
+    const auth = registerAuthRoutes(app, {
       appEnv,
       pools: options.pools,
       demoTotpEncryptionKey,
       sessionHashPepper,
       tlsEnabled,
+    });
+    await registerActivityRoutes(app, {
+      pools: options.pools,
+      auth,
+    });
+    const lmsSecrets: Record<string, string> = {
+      ...(options.config?.lmsSecrets ?? {}),
+      ...(options.lmsSecrets ?? {}),
+    };
+    await registerIngestionRoutes(app, {
+      pools: options.pools,
+      lmsSecrets,
     });
   }
 

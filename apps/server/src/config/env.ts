@@ -20,6 +20,8 @@ export interface ServerConfig {
   readonly databaseUrl: string;
   readonly demoTotpEncryptionKey?: string;
   readonly lmsHmacSecretLms01?: string;
+  readonly lmsHmacSecretLms02?: string;
+  readonly lmsSecrets: Readonly<Record<string, string>>;
   readonly sessionHashPepper?: string;
   readonly dockerLoopbackPublish?: string;
   readonly tlsCertPath?: string;
@@ -65,6 +67,7 @@ const rawEnvSchema = z.object({
   DEMO_TOTP_ENCRYPTION_KEY: z.string().trim().optional(),
   DEMO_SEED_DATABASE_URL: z.string().optional(),
   LMS_HMAC_SECRET_LMS01: z.string().trim().min(1).optional(),
+  LMS_HMAC_SECRET_LMS02: z.string().trim().min(1).optional(),
   SESSION_HASH_PEPPER: z.string().trim().min(1).optional(),
   DOCKER_LOOPBACK_PUBLISH: z.string().trim().optional(),
   TLS_CERT_PATH: z.string().trim().min(1).optional(),
@@ -115,6 +118,14 @@ export function parseServerConfig(
     throw new Error('TLS_CERT_PATH and TLS_KEY_PATH must both be set together or both omitted');
   }
 
+  const lmsSecrets: Record<string, string> = {};
+  if (parsed.LMS_HMAC_SECRET_LMS01) {
+    lmsSecrets['LMS-01'] = parsed.LMS_HMAC_SECRET_LMS01;
+  }
+  if (parsed.LMS_HMAC_SECRET_LMS02) {
+    lmsSecrets['LMS-02'] = parsed.LMS_HMAC_SECRET_LMS02;
+  }
+
   return {
     appEnv: parsed.APP_ENV,
     host: parsed.HOST,
@@ -122,6 +133,8 @@ export function parseServerConfig(
     databaseUrl: parsed.DATABASE_URL,
     demoTotpEncryptionKey: parsed.DEMO_TOTP_ENCRYPTION_KEY,
     lmsHmacSecretLms01: parsed.LMS_HMAC_SECRET_LMS01,
+    lmsHmacSecretLms02: parsed.LMS_HMAC_SECRET_LMS02,
+    lmsSecrets,
     sessionHashPepper: parsed.SESSION_HASH_PEPPER,
     dockerLoopbackPublish: parsed.DOCKER_LOOPBACK_PUBLISH,
     tlsCertPath: parsed.TLS_CERT_PATH,
