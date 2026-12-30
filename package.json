@@ -27,6 +27,8 @@
     "ci": "node scripts/ci-local.mjs"
   },
   "devDependencies": {
+    "@axe-core/playwright": "4.14.1",
+    "@playwright/test": "1.66.1",
     "@types/node": "26.6.12",
     "@types/pg": "8.23.1",
     "eslint": "10.17.0",

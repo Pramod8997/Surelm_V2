@@ -100,6 +100,9 @@ jobs:
             echo "No demo seed script or SQL present yet; skipping seed step."
           fi
 
+      - name: Generate local loopback TLS certificates
+        run: node scripts/gen-local-certs.mjs
+
       - name: Verify E2E suite presence and install Playwright browsers when configured
         run: |
           set -euo pipefail
@@ -111,9 +114,27 @@ jobs:
             npx --no-install playwright install --with-deps chromium
           fi
 
-      - name: Run Playwright E2E and accessibility suite
+      - name: Start HTTPS server and run Playwright E2E and accessibility suite
         run: |
+          set -euo pipefail
+          mkdir -p test-results
+          TLS_CERT_PATH="certs/localhost.crt" \
+          TLS_KEY_PATH="certs/localhost.key" \
+            node apps/server/dist/server.js > test-results/e2e-server.log 2>&1 &
+          SERVER_PID=$!
+          cleanup() {
+            kill "$SERVER_PID" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          for _ in $(seq 1 30); do
+            if curl -kfsS https://127.0.0.1:8443/readyz >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+          curl -kfsS https://127.0.0.1:8443/readyz >/dev/null
           env -u ADMIN_DATABASE_URL -u MIGRATOR_DATABASE_URL -u DEMO_SEED_DATABASE_URL \
+            E2E_BASE_URL="https://127.0.0.1:8443" \
             npm run test:e2e
 
       - name: Upload Playwright report and traces on failure

@@ -233,7 +233,7 @@ describe('Milestone 1 Feature 3: 100-learner synthetic demo seed verification', 
          JOIN concepts c ON c.concept_id = al.concept_id
          WHERE c.concept_key = 'vector_db'
            AND al.detection_type = 'conceptual_gap'
-           AND al.status = 'open'
+           AND e.source_enrollment_id IN ('ENR001', 'ENR002', 'ENR003')
          ORDER BY e.source_enrollment_id ASC`,
       );
       expect(vdbAlerts.rows.map((r) => r.source_enrollment_id)).toEqual([

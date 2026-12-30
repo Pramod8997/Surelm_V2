@@ -22,6 +22,7 @@ export interface ServerConfig {
   readonly lmsHmacSecretLms01?: string;
   readonly lmsHmacSecretLms02?: string;
   readonly lmsSecrets: Readonly<Record<string, string>>;
+  readonly demoSeedDatabaseUrl?: string;
   readonly sessionHashPepper?: string;
   readonly dockerLoopbackPublish?: string;
   readonly tlsCertPath?: string;
@@ -135,6 +136,7 @@ export function parseServerConfig(
     lmsHmacSecretLms01: parsed.LMS_HMAC_SECRET_LMS01,
     lmsHmacSecretLms02: parsed.LMS_HMAC_SECRET_LMS02,
     lmsSecrets,
+    demoSeedDatabaseUrl: parsed.DEMO_SEED_DATABASE_URL,
     sessionHashPepper: parsed.SESSION_HASH_PEPPER,
     dockerLoopbackPublish: parsed.DOCKER_LOOPBACK_PUBLISH,
     tlsCertPath: parsed.TLS_CERT_PATH,

@@ -32,10 +32,18 @@ export interface CohortSummary {
   readonly cohort_code: string;
 }
 
+export interface EnrollmentSummary {
+  readonly enrollment_id: string;
+  readonly source_enrollment_id: string;
+  readonly course_code: string;
+}
+
 export interface MeResponse {
   readonly alias: string;
+  readonly app_env: AppEnv;
   readonly roles: readonly ActorRole[];
   readonly cohorts: readonly CohortSummary[];
+  readonly enrollments: readonly EnrollmentSummary[];
   readonly scopes: readonly string[];
   readonly csrf_token: string;
 }

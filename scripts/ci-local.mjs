@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
+import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -16,12 +17,15 @@ const REPO_ROOT = path.resolve(SCRIPT_DIR, '..');
 function parseArgs(argv) {
   let withDb = false;
   let skipDb = false;
+  let withE2e = false;
 
   for (const arg of argv) {
     if (arg === '--with-db') {
       withDb = true;
     } else if (arg === '--skip-db') {
       skipDb = true;
+    } else if (arg === '--with-e2e') {
+      withE2e = true;
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
@@ -30,8 +34,11 @@ function parseArgs(argv) {
   if (withDb && skipDb) {
     throw new Error('Cannot combine --with-db and --skip-db.');
   }
+  if (skipDb && withE2e) {
+    throw new Error('Cannot combine --skip-db and --with-e2e.');
+  }
 
-  return { withDb, skipDb };
+  return { withDb, skipDb, withE2e };
 }
 
 function runCommand(command, args, { env = process.env, shell = false, capture = false } = {}) {
@@ -226,7 +233,76 @@ function buildAppRuntimeEnv(baseEnv, databaseUrl, totpKey) {
   return runtimeEnv;
 }
 
-async function runDatabaseGates({ withDb, skipDb }) {
+async function waitForReadyzHttps(port) {
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    const ok = await new Promise((resolve) => {
+      const req = https.get(
+        {
+          hostname: '127.0.0.1',
+          port,
+          path: '/readyz',
+          rejectUnauthorized: false,
+          timeout: 1500,
+        },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode === 200);
+        },
+      );
+      req.on('error', () => resolve(false));
+      req.on('timeout', () => {
+        req.destroy();
+        resolve(false);
+      });
+    });
+    if (ok) {
+      return;
+    }
+    await delay(400);
+  }
+  throw new Error(`Timed out waiting for HTTPS /readyz on 127.0.0.1:${port}`);
+}
+
+async function runE2eGate({ appEnv, seedEnv }) {
+  runNodeScript('Reset demo dataset before E2E', 'scripts/seed-demo.mjs', ['--reset'], seedEnv);
+  runNodeScript('Ensure local loopback TLS certificates', 'scripts/gen-local-certs.mjs');
+
+  const e2ePort = await allocateLoopbackPort();
+  const serverEnv = {
+    ...appEnv,
+    APP_ENV: 'local_demo',
+    HOST: '127.0.0.1',
+    PORT: String(e2ePort),
+    TLS_CERT_PATH: path.join(REPO_ROOT, 'certs', 'localhost.crt'),
+    TLS_KEY_PATH: path.join(REPO_ROOT, 'certs', 'localhost.key'),
+    DEMO_SEED_DATABASE_URL: seedEnv.MIGRATOR_DATABASE_URL,
+  };
+
+  console.log(`\n==> Starting local HTTPS server for E2E on https://127.0.0.1:${e2ePort}`);
+  const serverProc = spawn(
+    process.execPath,
+    [path.join(REPO_ROOT, 'apps', 'server', 'dist', 'server.js')],
+    {
+      cwd: REPO_ROOT,
+      env: serverEnv,
+      stdio: 'inherit',
+    },
+  );
+
+  try {
+    await waitForReadyzHttps(e2ePort);
+    const e2eEnv = {
+      ...appEnv,
+      E2E_BASE_URL: `https://127.0.0.1:${e2ePort}`,
+    };
+    runNpmStep('Run Playwright E2E and WCAG 2.2 AA suite', ['run', 'test:e2e'], e2eEnv);
+  } finally {
+    serverProc.kill();
+  }
+}
+
+async function runDatabaseGates({ withDb, skipDb, withE2e }) {
   if (skipDb) {
     console.log('\n==> Skipping database gates (--skip-db explicitly set).');
     return;
@@ -256,6 +332,9 @@ async function runDatabaseGates({ withDb, skipDb }) {
     const appEnv = buildAppRuntimeEnv(process.env, process.env.DATABASE_URL, ephemeralTotpKey);
     runNpmStep('Run integration tests (as learntrace_app)', ['run', 'test:integration'], appEnv);
     runNpmStep('Run security tests (as learntrace_app)', ['run', 'test:security'], appEnv);
+    if (withE2e) {
+      await runE2eGate({ appEnv, seedEnv });
+    }
     return;
   }
 
@@ -356,6 +435,9 @@ async function runDatabaseGates({ withDb, skipDb }) {
       appEnv,
     );
     runNpmStep('Run security tests (strictly as learntrace_app)', ['run', 'test:security'], appEnv);
+    if (withE2e) {
+      await runE2eGate({ appEnv, seedEnv });
+    }
   } finally {
     console.log(`\n==> Cleaning up ephemeral container ${containerName}`);
     dockerRunner.exec(['rm', '-f', containerName], { capture: true });

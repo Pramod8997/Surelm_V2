@@ -16,6 +16,7 @@ import type { DbPools } from './db/pools.js';
 import { registerActivityRoutes } from './modules/activity/routes.js';
 import { registerAuthRoutes } from './modules/authz/routes.js';
 import { registerCompletionRoutes } from './modules/completion/routes.js';
+import { registerDemoRoutes } from './modules/demo/routes.js';
 import { registerIngestionRoutes } from './modules/ingestion/routes.js';
 import { registerInterventionRoutes } from './modules/interventions/routes.js';
 
@@ -38,6 +39,7 @@ export interface BuildAppOptions {
   readonly webDistDir?: string;
   readonly pools?: DbPools;
   readonly demoTotpEncryptionKey?: string;
+  readonly demoSeedDatabaseUrl?: string;
   readonly sessionHashPepper?: string;
   readonly lmsSecrets?: Readonly<Record<string, string>>;
 }
@@ -347,6 +349,14 @@ async function configureApp<TServer extends http.Server | https.Server>(
       pools: options.pools,
       lmsSecrets,
     });
+    if (appEnv === 'local_demo' || appEnv === 'test') {
+      await registerDemoRoutes(app, {
+        pools: options.pools,
+        auth,
+        demoSeedDatabaseUrl: options.demoSeedDatabaseUrl ?? options.config?.demoSeedDatabaseUrl,
+        demoTotpEncryptionKey,
+      });
+    }
   }
 
   return app;

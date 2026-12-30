@@ -126,10 +126,34 @@ export function registerAuthRoutes<TServer extends http.Server | https.Server>(
     },
     async (request): Promise<MeResponse> => {
       const ctx = request.auth!;
+      const enrollments = await withRlsTransaction(
+        pools.interactiveReads,
+        { role: 'auth_bootstrap' },
+        async (client) => {
+          const res = await client.query<{
+            enrollment_id: string;
+            source_enrollment_id: string;
+            course_code: string;
+          }>(
+            `SELECT e.enrollment_id, e.source_enrollment_id, co.course_code
+             FROM enrollments e
+             JOIN course_versions cv ON cv.course_version_id = e.course_version_id
+             JOIN courses co ON co.course_id = cv.course_id
+             WHERE e.learner_account_id = $1::uuid
+               AND e.status = 'active'
+             ORDER BY e.source_enrollment_id ASC`,
+            [ctx.accountId],
+          );
+          return res.rows;
+        },
+      );
+
       return {
         alias: ctx.alias,
+        app_env: appEnv,
         roles: ctx.roles,
         cohorts: ctx.cohorts,
+        enrollments,
         scopes: ctx.scopes,
         csrf_token: ctx.csrfToken,
       };

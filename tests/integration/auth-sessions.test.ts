@@ -122,6 +122,7 @@ describe('Milestone 1 Feature 4: Fastify auth, sessions, /me, /readyz, and /ops/
     expect(meRes.statusCode).toBe(200);
     expect(meRes.json()).toEqual({
       alias: 'INST01',
+      app_env: 'test',
       roles: ['instructor'],
       cohorts: [
         {
@@ -129,6 +130,7 @@ describe('Milestone 1 Feature 4: Fastify auth, sessions, /me, /readyz, and /ops/
           cohort_code: 'AI101-2026-F1',
         },
       ],
+      enrollments: [],
       scopes: ['alerts:read', 'alerts:decide', 'interventions:write', 'heatmap:read'],
       csrf_token: loginBody.csrf_token,
     });
