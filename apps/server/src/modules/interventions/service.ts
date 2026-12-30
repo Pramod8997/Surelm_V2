@@ -89,33 +89,84 @@ async function resolveInstructorCohort(
   return res.rows[0] ?? null;
 }
 
+async function resolveAccountAliases(
+  pools: DbPools,
+  accountIds: readonly string[],
+): Promise<Map<string, string>> {
+  const uniqueIds = [...new Set(accountIds)];
+  if (uniqueIds.length === 0) {
+    return new Map();
+  }
+  return withRlsTransaction(pools.interactiveReads, { role: 'auth_bootstrap' }, async (client) => {
+    const res = await client.query<{ account_id: string; alias: string }>(
+      `SELECT account_id, alias
+         FROM accounts
+         WHERE account_id = ANY($1::uuid[])`,
+      [uniqueIds],
+    );
+    return new Map(res.rows.map((r) => [r.account_id, r.alias]));
+  });
+}
+
 async function emitInstructorFeedbackEvent(
   pools: DbPools,
   enrollmentId: string,
   instructorAlias: string,
   payload: Record<string, unknown>,
 ): Promise<void> {
+  const svc = await withRlsTransaction(
+    pools.interactiveReads,
+    { role: 'auth_bootstrap' },
+    async (client) => {
+      const res = await client.query<{ account_id: string; alias: string }>(
+        `SELECT a.account_id, a.alias
+         FROM grants g
+         JOIN accounts a ON a.account_id = g.account_id
+         JOIN enrollments e ON e.enrollment_id = $1::uuid
+         JOIN course_versions cv ON cv.course_version_id = e.course_version_id
+         WHERE g.role = 'lms_service'
+           AND g.revoked_at IS NULL
+           AND g.valid_from <= NOW()
+           AND (g.valid_until IS NULL OR g.valid_until > NOW())
+           AND (g.course_id IS NULL OR g.course_id = cv.course_id)
+           AND a.status = 'active'
+         ORDER BY a.alias ASC
+         LIMIT 1`,
+        [enrollmentId],
+      );
+      return res.rows[0] ?? null;
+    },
+  );
+  if (!svc) {
+    return;
+  }
+
   const eventId = `evt_fb_${randomUUID()}`;
-  const payloadSha256 = canonicalPayloadSha256(payload);
-  await withRlsTransaction(pools.worker, { role: 'worker' }, async (client) => {
-    await client.query(
-      `INSERT INTO learning_events (
-         source_id,
-         event_id,
-         enrollment_id,
-         event_type,
-         schema_version,
-         occurred_at,
-         provenance,
-         payload_sha256,
-         payload,
-         processed_at
-       ) VALUES (
-         $1, $2, $3::uuid, 'instructor_feedback', 1, NOW(), 'instructor_ui', $4, $5::jsonb, NOW()
-       )`,
-      [instructorAlias, eventId, enrollmentId, payloadSha256, JSON.stringify(payload)],
-    );
-  });
+  const fullPayload = { ...payload, instructor_alias: instructorAlias };
+  const payloadSha256 = canonicalPayloadSha256(fullPayload);
+  await withRlsTransaction(
+    pools.worker,
+    { role: 'lms_service', accountId: svc.account_id, serviceId: svc.alias },
+    async (client) => {
+      await client.query(
+        `INSERT INTO learning_events (
+           source_id,
+           event_id,
+           enrollment_id,
+           event_type,
+           schema_version,
+           occurred_at,
+           provenance,
+           payload_sha256,
+           payload,
+           processed_at
+         ) VALUES (
+           $1, $2, $3::uuid, 'instructor_feedback', 1, NOW(), 'instructor_ui', $4, $5::jsonb, NOW()
+         )`,
+        [svc.alias, eventId, enrollmentId, payloadSha256, JSON.stringify(fullPayload)],
+      );
+    },
+  );
 }
 
 /**
@@ -130,7 +181,7 @@ export async function getCohortAlerts(
   const pageLimit = Math.min(Math.max(filters.limit ?? 25, 1), 100);
   const cursor = filters.cursor ? decodeCursor(filters.cursor) : null;
 
-  return withRlsTransaction(
+  const pageData = await withRlsTransaction(
     pools.interactiveReads,
     { role: 'instructor', accountId },
     async (client) => {
@@ -195,7 +246,8 @@ export async function getCohortAlerts(
 
       const casesRes = await client.query<{
         alert_id: string;
-        learner_alias: string;
+        learner_account_id: string;
+        source_enrollment_id: string;
         concept_id: string | null;
         concept_name: string;
         detection_type: string;
@@ -211,7 +263,8 @@ export async function getCohortAlerts(
       }>(
         `SELECT
            a.alert_id,
-           acc.alias AS learner_alias,
+           e.learner_account_id,
+           e.source_enrollment_id,
            a.concept_id,
            COALESCE(c.display_name, 'General') AS concept_name,
            a.detection_type,
@@ -228,7 +281,6 @@ export async function getCohortAlerts(
              JOIN cohort_item_statistics cis
                ON cis.cohort_id = a.cohort_id AND cis.item_family_id = i.item_family_id
              WHERE ic.concept_id = a.concept_id
-               AND i.course_version_id = $1::uuid
            ) AS cohort_failure_rate,
            EXISTS (
              SELECT 1
@@ -239,7 +291,6 @@ export async function getCohortAlerts(
            a.updated_at
          FROM alerts a
          JOIN enrollments e ON e.enrollment_id = a.enrollment_id
-         JOIN accounts acc ON acc.account_id = e.learner_account_id
          LEFT JOIN concepts c ON c.concept_id = a.concept_id
          LEFT JOIN learner_concept_state lcs
            ON lcs.enrollment_id = a.enrollment_id AND lcs.concept_id = a.concept_id
@@ -270,25 +321,41 @@ export async function getCohortAlerts(
           sample_size: r.sample_size ?? 0,
           status: r.status,
         })),
-        cases: pageRows.map((r) => ({
-          alert_id: r.alert_id,
-          learner_alias: r.learner_alias,
-          concept_id: r.concept_id,
-          concept_name: r.concept_name,
-          detection_type: r.detection_type,
-          priority: r.priority,
-          status: r.status,
-          mastery_estimate: r.mastery_estimate ?? 0.5,
-          distinct_missed: r.distinct_missed ?? 0,
-          distinct_total: r.distinct_total ?? 0,
-          cohort_failure_rate: Number(r.cohort_failure_rate ?? 0),
-          pending_recompute: r.pending_recompute,
-          updated_at: r.updated_at.toISOString(),
-        })),
+        pageRows,
         next_cursor: nextCursor,
       };
     },
   );
+
+  if (!pageData) {
+    return null;
+  }
+
+  const aliases = await resolveAccountAliases(
+    pools,
+    pageData.pageRows.map((r) => r.learner_account_id),
+  );
+
+  return {
+    cohort_id: pageData.cohort_id,
+    shared_content_issues: pageData.shared_content_issues,
+    cases: pageData.pageRows.map((r) => ({
+      alert_id: r.alert_id,
+      learner_alias: aliases.get(r.learner_account_id) ?? r.source_enrollment_id,
+      concept_id: r.concept_id,
+      concept_name: r.concept_name,
+      detection_type: r.detection_type,
+      priority: r.priority,
+      status: r.status,
+      mastery_estimate: r.mastery_estimate ?? 0.5,
+      distinct_missed: r.distinct_missed ?? 0,
+      distinct_total: r.distinct_total ?? 0,
+      cohort_failure_rate: Number(r.cohort_failure_rate ?? 0),
+      pending_recompute: r.pending_recompute,
+      updated_at: r.updated_at.toISOString(),
+    })),
+    next_cursor: pageData.next_cursor,
+  };
 }
 
 /**
@@ -300,7 +367,7 @@ export async function getCohortHeatmap(
   cohortRef: string,
   conceptVersion?: number,
 ) {
-  return withRlsTransaction(
+  const heatmapData = await withRlsTransaction(
     pools.interactiveReads,
     { role: 'instructor', accountId },
     async (client) => {
@@ -370,13 +437,13 @@ export async function getCohortHeatmap(
 
       const learnersRes = await client.query<{
         enrollment_id: string;
-        learner_alias: string;
+        learner_account_id: string;
+        source_enrollment_id: string;
       }>(
-        `SELECT e.enrollment_id, acc.alias AS learner_alias
+        `SELECT e.enrollment_id, e.learner_account_id, e.source_enrollment_id
          FROM enrollments e
-         JOIN accounts acc ON acc.account_id = e.learner_account_id
          WHERE e.cohort_id = $1::uuid
-         ORDER BY acc.alias ASC`,
+         ORDER BY e.source_enrollment_id ASC`,
         [cohort.cohort_id],
       );
 
@@ -414,29 +481,48 @@ export async function getCohortHeatmap(
 
       return {
         cohort_id: cohort.cohort_id,
-        concepts: orderedConcepts.map((c) => ({
-          concept_id: c.concept_id,
-          concept_key: c.concept_key,
-          display_name: c.display_name,
-          concept_version: c.concept_version,
-        })),
-        learners: learnersRes.rows.map((l) => ({
-          enrollment_id: l.enrollment_id,
-          learner_alias: l.learner_alias,
-          cells: orderedConcepts.map((c) => {
-            const st = stateLookup.get(`${l.enrollment_id}:${c.concept_id}`);
-            return {
-              concept_id: c.concept_id,
-              mastery_p: st?.mastery_p ?? 0.5,
-              state_label: st?.state_label ?? 'unencountered',
-              independent_count: st?.independent_count ?? 0,
-            };
-          }),
-        })),
+        orderedConcepts,
+        learnersRes: learnersRes.rows,
+        stateLookup,
         shared_content_issues: sharedRes.rows,
       };
     },
   );
+
+  if (!heatmapData) {
+    return null;
+  }
+
+  const aliases = await resolveAccountAliases(
+    pools,
+    heatmapData.learnersRes.map((l) => l.learner_account_id),
+  );
+
+  return {
+    cohort_id: heatmapData.cohort_id,
+    concepts: heatmapData.orderedConcepts.map((c) => ({
+      concept_id: c.concept_id,
+      concept_key: c.concept_key,
+      display_name: c.display_name,
+      concept_version: c.concept_version,
+    })),
+    learners: heatmapData.learnersRes
+      .map((l) => ({
+        enrollment_id: l.enrollment_id,
+        learner_alias: aliases.get(l.learner_account_id) ?? l.source_enrollment_id,
+        cells: heatmapData.orderedConcepts.map((c) => {
+          const st = heatmapData.stateLookup.get(`${l.enrollment_id}:${c.concept_id}`);
+          return {
+            concept_id: c.concept_id,
+            mastery_p: st?.mastery_p ?? 0.5,
+            state_label: st?.state_label ?? 'unencountered',
+            independent_count: st?.independent_count ?? 0,
+          };
+        }),
+      }))
+      .sort((a, b) => a.learner_alias.localeCompare(b.learner_alias)),
+    shared_content_issues: heatmapData.shared_content_issues,
+  };
 }
 
 /**
@@ -447,7 +533,7 @@ export async function getAlertDetail(pools: DbPools, accountId: string, alertId:
     return null;
   }
 
-  return withRlsTransaction(
+  const detailData = await withRlsTransaction(
     pools.interactiveReads,
     { role: 'instructor', accountId },
     async (client) => {
@@ -464,7 +550,8 @@ export async function getAlertDetail(pools: DbPools, accountId: string, alertId:
         uncertainty_note: string;
         opened_at: Date;
         updated_at: Date;
-        learner_alias: string | null;
+        learner_account_id: string | null;
+        source_enrollment_id: string | null;
         concept_name: string | null;
         mastery_p: number | null;
         distinct_missed_cnt: number | null;
@@ -484,7 +571,8 @@ export async function getAlertDetail(pools: DbPools, accountId: string, alertId:
            a.uncertainty_note,
            a.opened_at,
            a.updated_at,
-           acc.alias AS learner_alias,
+           e.learner_account_id,
+           e.source_enrollment_id,
            c.display_name AS concept_name,
            lcs.mastery_p,
            lcs.distinct_missed_cnt,
@@ -492,7 +580,6 @@ export async function getAlertDetail(pools: DbPools, accountId: string, alertId:
            lcs.state_label
          FROM alerts a
          LEFT JOIN enrollments e ON e.enrollment_id = a.enrollment_id
-         LEFT JOIN accounts acc ON acc.account_id = e.learner_account_id
          LEFT JOIN concepts c ON c.concept_id = a.concept_id
          LEFT JOIN learner_concept_state lcs
            ON lcs.enrollment_id = a.enrollment_id AND lcs.concept_id = a.concept_id
@@ -608,16 +695,24 @@ export async function getAlertDetail(pools: DbPools, accountId: string, alertId:
           mastery_p: number | null;
           state_label: string | null;
         }>(
-          `SELECT
-             cp.prerequisite_id AS concept_id,
+          `WITH RECURSIVE prereq_tree AS (
+             SELECT cp.prerequisite_id
+             FROM concept_prerequisites cp
+             WHERE cp.concept_id = $2::uuid
+             UNION
+             SELECT cp2.prerequisite_id
+             FROM concept_prerequisites cp2
+             JOIN prereq_tree pt ON pt.prerequisite_id = cp2.concept_id
+           )
+           SELECT
+             pt.prerequisite_id AS concept_id,
              c.display_name AS concept_name,
              lcs.mastery_p,
              lcs.state_label
-           FROM concept_prerequisites cp
-           JOIN concepts c ON c.concept_id = cp.prerequisite_id
+           FROM prereq_tree pt
+           JOIN concepts c ON c.concept_id = pt.prerequisite_id
            LEFT JOIN learner_concept_state lcs
-             ON lcs.enrollment_id = $1::uuid AND lcs.concept_id = cp.prerequisite_id
-           WHERE cp.concept_id = $2::uuid
+             ON lcs.enrollment_id = $1::uuid AND lcs.concept_id = pt.prerequisite_id
            ORDER BY c.display_name ASC`,
           [alert.enrollment_id, alert.concept_id],
         );
@@ -709,7 +804,8 @@ export async function getAlertDetail(pools: DbPools, accountId: string, alertId:
       return {
         alert_id: alert.alert_id,
         cohort_id: alert.cohort_id,
-        learner_alias: alert.learner_alias,
+        learner_account_id: alert.learner_account_id,
+        source_enrollment_id: alert.source_enrollment_id,
         concept_id: alert.concept_id,
         concept_name: alert.concept_name,
         detection_type: alert.detection_type,
@@ -747,6 +843,22 @@ export async function getAlertDetail(pools: DbPools, accountId: string, alertId:
       };
     },
   );
+
+  if (!detailData) {
+    return null;
+  }
+
+  let learnerAlias: string | null = detailData.source_enrollment_id;
+  if (detailData.learner_account_id) {
+    const aliases = await resolveAccountAliases(pools, [detailData.learner_account_id]);
+    learnerAlias = aliases.get(detailData.learner_account_id) ?? detailData.source_enrollment_id;
+  }
+
+  const { learner_account_id: _accId, source_enrollment_id: _srcId, ...rest } = detailData;
+  return {
+    ...rest,
+    learner_alias: learnerAlias,
+  };
 }
 
 /**
@@ -1136,7 +1248,7 @@ export async function recordFollowUp(
  * Generates an in-app digest preview with send-time grant and eligibility rechecks (Test 59).
  */
 export async function getDigestPreview(pools: DbPools, accountId: string, cohortRef: string) {
-  return withRlsTransaction(
+  const previewData = await withRlsTransaction(
     pools.interactiveReads,
     { role: 'instructor', accountId },
     async (client) => {
@@ -1147,7 +1259,8 @@ export async function getDigestPreview(pools: DbPools, accountId: string, cohort
 
       const eligibleRes = await client.query<{
         alert_id: string;
-        learner_alias: string;
+        learner_account_id: string;
+        source_enrollment_id: string;
         concept_name: string;
         mastery_p: number;
         status: string;
@@ -1155,14 +1268,14 @@ export async function getDigestPreview(pools: DbPools, accountId: string, cohort
       }>(
         `SELECT
            a.alert_id,
-           acc.alias AS learner_alias,
+           e.learner_account_id,
+           e.source_enrollment_id,
            COALESCE(c.display_name, 'General') AS concept_name,
            lcs.mastery_p,
            a.status,
            a.severity AS priority
          FROM alerts a
          JOIN enrollments e ON e.enrollment_id = a.enrollment_id
-         JOIN accounts acc ON acc.account_id = e.learner_account_id
          JOIN learner_concept_state lcs
            ON lcs.enrollment_id = a.enrollment_id AND lcs.concept_id = a.concept_id
          LEFT JOIN concepts c ON c.concept_id = a.concept_id
@@ -1179,9 +1292,31 @@ export async function getDigestPreview(pools: DbPools, accountId: string, cohort
       return {
         cohort_id: cohort.cohort_id,
         cohort_code: cohort.cohort_code,
-        generated_at: new Date().toISOString(),
-        cases: eligibleRes.rows,
+        rows: eligibleRes.rows,
       };
     },
   );
+
+  if (!previewData) {
+    return null;
+  }
+
+  const aliases = await resolveAccountAliases(
+    pools,
+    previewData.rows.map((r) => r.learner_account_id),
+  );
+
+  return {
+    cohort_id: previewData.cohort_id,
+    cohort_code: previewData.cohort_code,
+    generated_at: new Date().toISOString(),
+    cases: previewData.rows.map((r) => ({
+      alert_id: r.alert_id,
+      learner_alias: aliases.get(r.learner_account_id) ?? r.source_enrollment_id,
+      concept_name: r.concept_name,
+      mastery_p: r.mastery_p,
+      status: r.status,
+      priority: r.priority,
+    })),
+  };
 }

@@ -43,10 +43,7 @@ export function createAnalyticsWorkerHooks(): WorkerHooks {
         return;
       }
 
-      if (
-        event.event_type === 'question_answered' ||
-        event.event_type === 'regrade_correction'
-      ) {
+      if (event.event_type === 'question_answered' || event.event_type === 'regrade_correction') {
         const familiesRes = await client.query<{ item_family_id: string }>(
           `SELECT DISTINCT i.item_family_id
            FROM item_responses ir
@@ -102,7 +99,9 @@ export function createAnalyticsWorkerHooks(): WorkerHooks {
       const itemFamilyId =
         typeof job.payload['item_family_id'] === 'string' ? job.payload['item_family_id'] : null;
       if (!cohortId || !itemFamilyId) {
-        throw new Error(`Missing cohort_id or item_family_id for recompute_cohort_item ${job.job_id}`);
+        throw new Error(
+          `Missing cohort_id or item_family_id for recompute_cohort_item ${job.job_id}`,
+        );
       }
       await recomputeCohortItemStatistics(client, cohortId, itemFamilyId);
     },

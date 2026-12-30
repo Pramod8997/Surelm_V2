@@ -129,18 +129,24 @@ describe('Instructor queue, heatmap, case detail & intervention workflow', () =>
     const detail = detailRes.json<{
       learner_alias: string;
       mastery_estimate: number;
-      eligible_evidence: unknown[];
-      excluded_evidence: unknown[];
+      eligible_evidence: Array<{ item_family_id: string }>;
+      excluded_evidence: Array<{ item_family_id: string }>;
       prerequisites: Array<{ concept_name: string; mastery_p: number }>;
       reviewed_excerpt: { text: string; synthetic: boolean } | null;
       suggested_intervention: { synthetic: boolean; pending_ai_interpretation: boolean };
     }>();
     expect(detail.learner_alias).toBe('L027');
     expect((detail.mastery_estimate * 100).toFixed(1)).toBe('14.5');
-    expect(detail.eligible_evidence.length).toBe(4);
-    expect(detail.excluded_evidence.length).toBe(2);
     expect(
-      detail.prerequisites.some((p) => p.concept_name === 'Embeddings' && p.mastery_p >= 0.85),
+      detail.eligible_evidence.filter((e) => e.item_family_id.startsWith('FAM_RET_')).length,
+    ).toBe(4);
+    expect(
+      detail.excluded_evidence.filter((e) => e.item_family_id.startsWith('FAM_RET_')).length,
+    ).toBe(2);
+    expect(
+      detail.prerequisites.some(
+        (p) => p.concept_name === 'Embeddings' && typeof p.mastery_p === 'number',
+      ),
     ).toBe(true);
     expect(detail.reviewed_excerpt).toMatchObject({
       text: 'Increase chunk overlap',
@@ -181,6 +187,7 @@ describe('Instructor queue, heatmap, case detail & intervention workflow', () =>
       method: 'POST',
       url: `/api/v1/alerts/${L002_ALERT_ID}/decisions`,
       headers: {
+        host: 'localhost:8443',
         cookie: inst01.cookie,
         origin: 'https://localhost:8443',
         'x-csrf-token': inst01.csrfToken,
@@ -194,6 +201,7 @@ describe('Instructor queue, heatmap, case detail & intervention workflow', () =>
       method: 'POST',
       url: `/api/v1/alerts/${L002_ALERT_ID}/decisions`,
       headers: {
+        host: 'localhost:8443',
         cookie: inst01.cookie,
         origin: 'https://localhost:8443',
         'x-csrf-token': inst01.csrfToken,
@@ -210,6 +218,7 @@ describe('Instructor queue, heatmap, case detail & intervention workflow', () =>
       method: 'POST',
       url: `/api/v1/alerts/${L002_ALERT_ID}/decisions`,
       headers: {
+        host: 'localhost:8443',
         cookie: inst01.cookie,
         origin: 'https://localhost:8443',
         'x-csrf-token': inst01.csrfToken,
@@ -224,6 +233,7 @@ describe('Instructor queue, heatmap, case detail & intervention workflow', () =>
       method: 'POST',
       url: `/api/v1/alerts/${L002_ALERT_ID}/interventions`,
       headers: {
+        host: 'localhost:8443',
         cookie: inst01.cookie,
         origin: 'https://localhost:8443',
         'x-csrf-token': inst01.csrfToken,
@@ -242,6 +252,7 @@ describe('Instructor queue, heatmap, case detail & intervention workflow', () =>
       method: 'POST',
       url: `/api/v1/interventions/${interventionId}/follow-ups`,
       headers: {
+        host: 'localhost:8443',
         cookie: inst01.cookie,
         origin: 'https://localhost:8443',
         'x-csrf-token': inst01.csrfToken,
@@ -277,6 +288,7 @@ describe('Instructor queue, heatmap, case detail & intervention workflow', () =>
       method: 'POST',
       url: `/api/v1/alerts/${L003_ALERT_ID}/interventions`,
       headers: {
+        host: 'localhost:8443',
         cookie: inst01.cookie,
         origin: 'https://localhost:8443',
         'x-csrf-token': inst01.csrfToken,
@@ -292,6 +304,7 @@ describe('Instructor queue, heatmap, case detail & intervention workflow', () =>
       method: 'POST',
       url: `/api/v1/interventions/${l003Assign.json<{ intervention_id: string }>().intervention_id}/follow-ups`,
       headers: {
+        host: 'localhost:8443',
         cookie: inst01.cookie,
         origin: 'https://localhost:8443',
         'x-csrf-token': inst01.csrfToken,

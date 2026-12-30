@@ -90,12 +90,12 @@ export async function evaluateConceptualGapAlerts(
   const suspectFamilies = new Set(suspectRes.rows.map((r) => r.item_family_id));
 
   const statesRes = await client.query<ConceptStateRow>(
-    `SELECT lcs.concept_id, c.concept_name, lcs.mastery_p, lcs.exposure_count,
+    `SELECT lcs.concept_id, c.display_name AS concept_name, lcs.mastery_p, lcs.exposure_count,
             lcs.independent_count, lcs.distinct_missed_cnt
      FROM learner_concept_state lcs
      JOIN concepts c ON c.concept_id = lcs.concept_id
      WHERE lcs.enrollment_id = $1::uuid
-     ORDER BY c.concept_name ASC`,
+     ORDER BY c.display_name ASC`,
     [enrollmentId],
   );
   if (statesRes.rows.length === 0) {
@@ -103,10 +103,10 @@ export async function evaluateConceptualGapAlerts(
   }
 
   const intervalsRes = await client.query<{ start_at: Date; end_at: Date }>(
-    `SELECT start_at, end_at
+    `SELECT lower(active_range) AS start_at, upper(active_range) AS end_at
      FROM activity_intervals
      WHERE learner_account_id = $1::uuid
-     ORDER BY start_at ASC`,
+     ORDER BY lower(active_range) ASC`,
     [enr.learner_account_id],
   );
   const intervals = intervalsRes.rows.map((r) => ({ startAt: r.start_at, endAt: r.end_at }));

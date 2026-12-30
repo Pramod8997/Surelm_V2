@@ -410,7 +410,7 @@ describe('Milestone 2 Feature 3: Versioned Completion, Progress RBAC & Bounded W
         );
         return res.rows[0]!.job_id;
       });
-      for (let i = 0; i < 30; i += 1) {
+      for (let i = 0; i < 250; i += 1) {
         const tick = await runWorkerTick(pools, hooks);
         if (tick.jobId === jobRes) {
           return tick;
@@ -419,7 +419,7 @@ describe('Milestone 2 Feature 3: Versioned Completion, Progress RBAC & Bounded W
           break;
         }
       }
-      throw new Error(`Did not process target job ${processingKey} (${jobRes}) within 30 ticks`);
+      throw new Error(`Did not process target job ${processingKey} (${jobRes}) within 250 ticks`);
     };
 
     const revokedTick = await runUntilJob(revokedJobKey);

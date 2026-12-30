@@ -162,6 +162,7 @@ describe('Milestone 1 Feature 3: 100-learner synthetic demo seed verification', 
          JOIN enrollments e ON e.enrollment_id = lcs.enrollment_id
          JOIN concepts c ON c.concept_id = lcs.concept_id
          WHERE e.source_enrollment_id = 'ENR027'
+           AND c.concept_key IN ('embeddings', 'retrieval_strategies')
          ORDER BY c.concept_key ASC`,
       );
       expect(l027States.rows).toHaveLength(2);
@@ -182,7 +183,9 @@ describe('Milestone 1 Feature 3: 100-learner synthetic demo seed verification', 
         `SELECT ir.is_independent
          FROM item_responses ir
          JOIN enrollments e ON e.enrollment_id = ir.enrollment_id
-         WHERE e.source_enrollment_id = 'ENR027'`,
+         JOIN items i ON i.item_id = ir.item_id
+         WHERE e.source_enrollment_id = 'ENR027'
+           AND i.item_family_id LIKE 'FAM_RET_%'`,
       );
       const eligibleCount = l027Responses.rows.filter((r) => r.is_independent).length;
       const excludedCount = l027Responses.rows.filter((r) => !r.is_independent).length;

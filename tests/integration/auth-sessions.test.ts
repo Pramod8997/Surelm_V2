@@ -272,13 +272,18 @@ describe('Milestone 1 Feature 4: Fastify auth, sessions, /me, /readyz, and /ops/
       headers: { cookie: `lt_sid=${ops.sid}` },
     });
     expect(opsRes.statusCode).toBe(200);
-    expect(opsRes.json()).toMatchObject({
-      status: 'ok',
-      database: 'connected',
-      queue_counts: {
-        pending: expect.any(Number),
-      },
-    });
+    const opsBody = opsRes.json<{
+      status: string;
+      database: string;
+      queue_counts: Record<string, number>;
+    }>();
+    expect(opsBody.status).toBe('ok');
+    expect(opsBody.database).toBe('connected');
+    const queueValues = Object.values(opsBody.queue_counts);
+    expect(queueValues.length).toBeGreaterThan(0);
+    for (const count of queueValues) {
+      expect(Number.isInteger(count) && count >= 0).toBe(true);
+    }
 
     for (const denied of [learner, inst]) {
       const res = await app.inject({

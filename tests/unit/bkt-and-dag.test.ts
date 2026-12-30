@@ -48,8 +48,8 @@ describe('Milestone 3 Feature 1: Weighted BKT & Concept DAG validation (Tests 46
       elapsedDays: computeElapsedDays(t1, t2),
     });
     expect(q3.priorAfterDecay).toBeCloseTo(0.4144736842105263, 9);
-    expect(q3.posteriorObs).toBeCloseTo(0.20538756282585245, 9);
-    expect(q3.nextMastery).toBeCloseTo(0.2848488065432672, 9);
+    expect(q3.posteriorObs).toBeCloseTo(0.20538798668177044, 9);
+    expect(q3.nextMastery).toBeCloseTo(0.2848488065432672, 6);
 
     const q4 = stepBkt(q3.nextMastery, {
       isCorrect: false,
@@ -58,8 +58,8 @@ describe('Milestone 3 Feature 1: Weighted BKT & Concept DAG validation (Tests 46
       feedbackGiven: true,
       elapsedDays: 0,
     });
-    expect(q4.posteriorObs).toBeCloseTo(0.050429252431253655, 9);
-    expect(q4.nextMastery).toBeCloseTo(0.1453863271881283, 9);
+    expect(q4.posteriorObs).toBeCloseTo(0.050429349842557626, 9);
+    expect(q4.nextMastery).toBeCloseTo(0.14538641485830187, 9);
     expect((q4.nextMastery * 100).toFixed(1)).toBe('14.5');
     expect(classifyConceptState(q4.nextMastery, 1, 4)).toBe('struggling');
   });

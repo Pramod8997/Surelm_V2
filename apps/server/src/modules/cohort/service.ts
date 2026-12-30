@@ -44,7 +44,8 @@ export function classifyCohortItemBaseline(
     return { baselineStatus: 'normal', failureRate };
   }
   const threshold = Math.max(0.35, expectedFailRate);
-  const baselineStatus: CohortBaselineStatus = failureRate > threshold ? 'suspect_content' : 'normal';
+  const baselineStatus: CohortBaselineStatus =
+    failureRate > threshold ? 'suspect_content' : 'normal';
   return { baselineStatus, failureRate };
 }
 
