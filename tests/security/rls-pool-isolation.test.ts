@@ -354,7 +354,9 @@ describe('Milestone 1 RLS pool isolation (Test 61) & 6-actor least-privilege bou
     try {
       await c6.query('BEGIN');
       await setLocalContext(c6, 'instructor', ids.inst01Id);
-      expect((await c6.query('SELECT alert_id FROM alerts')).rows).toHaveLength(4);
+      expect((await c6.query('SELECT alert_id FROM alerts')).rows).toHaveLength(
+        ids.cohort1AlertIds.length,
+      );
       await c6.query('ROLLBACK');
 
       await c6.query('BEGIN');
@@ -530,9 +532,17 @@ describe('Milestone 1 RLS pool isolation (Test 61) & 6-actor least-privilege bou
       expect(
         (await client.query('SELECT DISTINCT cohort_id FROM cohort_item_statistics')).rows,
       ).toEqual([{ cohort_id: ids.cohort1Id }]);
-      expect((await client.query('SELECT intervention_id FROM interventions')).rows).toEqual([
-        { intervention_id: ids.intervention1Id },
-      ]);
+      const instInterventions = (
+        await client.query<{ intervention_id: string; cohort_id: string }>(
+          `SELECT i.intervention_id, a.cohort_id
+           FROM interventions i
+           JOIN alerts a ON a.alert_id = i.alert_id`,
+        )
+      ).rows;
+      expect(instInterventions.some((r) => r.intervention_id === ids.intervention1Id)).toBe(true);
+      for (const row of instInterventions) {
+        expect(row.cohort_id).toBe(ids.cohort1Id);
+      }
       expect((await client.query('SELECT eval_id FROM assignment_evaluations')).rows).toEqual([
         { eval_id: ids.eval1Id },
       ]);

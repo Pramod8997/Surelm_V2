@@ -241,7 +241,8 @@ describe('Milestone 3 Feature 2: Cohort Normalization, Alert Engine & Worker Ana
 
   it('Tests 56, 57, 58, 59, 60 & 72: decay guard, 72h cooldown, snooze restoration, dismissal, recovery, accommodations & missing_follow_up', async () => {
     const hooks = createAnalyticsWorkerHooks();
-    await drainWorkerQueue(pools, hooks, 500);
+    // Drain any pre-existing jobs from prior tests without running analytics hooks on L027
+    await drainWorkerQueue(pools, {}, 500);
 
     const ctx = await withRlsTransaction(pools.worker, { role: 'worker' }, async (client) => {
       const enrRes = await client.query<{
