@@ -89,23 +89,43 @@ async function resolveInstructorCohort(
   return res.rows[0] ?? null;
 }
 
+const accountAliasCache = new Map<string, string>();
+
 async function resolveAccountAliases(
   pools: DbPools,
   accountIds: readonly string[],
 ): Promise<Map<string, string>> {
-  const uniqueIds = [...new Set(accountIds)];
-  if (uniqueIds.length === 0) {
-    return new Map();
+  const result = new Map<string, string>();
+  const missingIds: string[] = [];
+  for (const id of new Set(accountIds)) {
+    const cached = accountAliasCache.get(id);
+    if (cached) {
+      result.set(id, cached);
+    } else {
+      missingIds.push(id);
+    }
   }
-  return withRlsTransaction(pools.interactiveReads, { role: 'auth_bootstrap' }, async (client) => {
-    const res = await client.query<{ account_id: string; alias: string }>(
-      `SELECT account_id, alias
+  if (missingIds.length === 0) {
+    return result;
+  }
+  const fetched = await withRlsTransaction(
+    pools.interactiveReads,
+    { role: 'auth_bootstrap' },
+    async (client) => {
+      const res = await client.query<{ account_id: string; alias: string }>(
+        `SELECT account_id, alias
          FROM accounts
          WHERE account_id = ANY($1::uuid[])`,
-      [uniqueIds],
-    );
-    return new Map(res.rows.map((r) => [r.account_id, r.alias]));
-  });
+        [missingIds],
+      );
+      return res.rows;
+    },
+  );
+  for (const row of fetched) {
+    accountAliasCache.set(row.account_id, row.alias);
+    result.set(row.account_id, row.alias);
+  }
+  return result;
 }
 
 async function emitInstructorFeedbackEvent(

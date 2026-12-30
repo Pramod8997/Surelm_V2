@@ -35,26 +35,16 @@ async function loadEnrollmentCohortId(
  * cohort item normalization, and conceptual-gap alert evaluation into
  * `process_event`, `replay_enrollment`, and `recompute_cohort_item`.
  */
+const COHORT_RECOMPUTE_THROTTLE_MS = 2_000;
+
 export function createAnalyticsWorkerHooks(): WorkerHooks {
+  const lastCohortRecompute = new Map<string, number>();
+
   return {
     onProcessEvent: async (client, event) => {
       const cohortId = await loadEnrollmentCohortId(client, event.enrollment_id);
       if (!cohortId) {
         return;
-      }
-
-      if (event.event_type === 'question_answered' || event.event_type === 'regrade_correction') {
-        const familiesRes = await client.query<{ item_family_id: string }>(
-          `SELECT DISTINCT i.item_family_id
-           FROM item_responses ir
-           JOIN items i ON i.item_id = ir.item_id
-           WHERE ir.source_event_pk = $1::uuid
-              OR ($2::uuid IS NOT NULL AND ir.source_event_pk = $2::uuid)`,
-          [event.event_pk, event.references_event_pk],
-        );
-        for (const fam of familiesRes.rows) {
-          await recomputeCohortItemStatistics(client, cohortId, fam.item_family_id);
-        }
       }
 
       if (
@@ -70,6 +60,29 @@ export function createAnalyticsWorkerHooks(): WorkerHooks {
           triggerEventType: event.event_type,
           suppressNotifications: false,
         });
+      }
+
+      if (event.event_type === 'question_answered' || event.event_type === 'regrade_correction') {
+        const familiesRes = await client.query<{ item_family_id: string }>(
+          `SELECT DISTINCT i.item_family_id
+           FROM item_responses ir
+           JOIN items i ON i.item_id = ir.item_id
+           WHERE ir.source_event_pk = $1::uuid
+              OR ($2::uuid IS NOT NULL AND ir.source_event_pk = $2::uuid)`,
+          [event.event_pk, event.references_event_pk],
+        );
+        const now = Date.now();
+        for (const fam of familiesRes.rows) {
+          const cacheKey = `${cohortId}:${fam.item_family_id}`;
+          const lastAt = lastCohortRecompute.get(cacheKey) ?? 0;
+          if (
+            event.event_type === 'regrade_correction' ||
+            now - lastAt >= COHORT_RECOMPUTE_THROTTLE_MS
+          ) {
+            lastCohortRecompute.set(cacheKey, now);
+            await recomputeCohortItemStatistics(client, cohortId, fam.item_family_id);
+          }
+        }
       }
     },
 

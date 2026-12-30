@@ -20,6 +20,7 @@ declare module 'fastify' {
 const TIMESTAMP_WINDOW_SECONDS = 300;
 const EPOCH_SECONDS_RE = /^\d+$/;
 const SIGNATURE_RE = /^v1=([0-9a-f]{64})$/i;
+const SERVICE_GRANT_CACHE_TTL_MS = 10_000;
 
 function sendLmsError(
   reply: FastifyReply,
@@ -55,6 +56,8 @@ export function createLmsHmacMiddleware(
   pools: DbPools,
   lmsSecrets: Readonly<Record<string, string>>,
 ): preHandlerHookHandler {
+  const serviceAccountCache = new Map<string, { accountId: string; expiresAt: number }>();
+
   return async (request, reply) => {
     if (request.cookies[SESSION_COOKIE_NAME]) {
       return sendLmsError(
@@ -146,37 +149,49 @@ export function createLmsHmacMiddleware(
       );
     }
 
-    let serviceAccountId: string | null = null;
-    try {
-      serviceAccountId = await withRlsTransaction(
-        pools.interactiveReads,
-        { role: 'auth_bootstrap' },
-        async (client) => {
-          const res = await client.query<{ account_id: string }>(
-            `SELECT a.account_id
-             FROM accounts a
-             JOIN grants g ON g.account_id = a.account_id
-             WHERE a.alias = $1
-               AND a.account_type = 'service'
-               AND a.status = 'active'
-               AND g.role = 'lms_service'
-               AND g.revoked_at IS NULL
-               AND g.valid_from <= NOW()
-               AND (g.valid_until IS NULL OR g.valid_until > NOW())
-             LIMIT 1`,
-            [serviceId],
-          );
-          return res.rows[0]?.account_id ?? null;
-        },
-      );
-    } catch {
-      return sendLmsError(
-        reply,
-        request,
-        503,
-        'SERVICE_UNAVAILABLE',
-        'Database is temporarily unavailable.',
-      );
+    const nowMs = Date.now();
+    const cachedService = serviceAccountCache.get(serviceId);
+    let serviceAccountId: string | null =
+      cachedService && cachedService.expiresAt > nowMs ? cachedService.accountId : null;
+
+    if (!serviceAccountId) {
+      try {
+        serviceAccountId = await withRlsTransaction(
+          pools.academicWrites,
+          { role: 'auth_bootstrap' },
+          async (client) => {
+            const res = await client.query<{ account_id: string }>(
+              `SELECT a.account_id
+               FROM accounts a
+               JOIN grants g ON g.account_id = a.account_id
+               WHERE a.alias = $1
+                 AND a.account_type = 'service'
+                 AND a.status = 'active'
+                 AND g.role = 'lms_service'
+                 AND g.revoked_at IS NULL
+                 AND g.valid_from <= NOW()
+                 AND (g.valid_until IS NULL OR g.valid_until > NOW())
+               LIMIT 1`,
+              [serviceId],
+            );
+            return res.rows[0]?.account_id ?? null;
+          },
+        );
+      } catch {
+        return sendLmsError(
+          reply,
+          request,
+          503,
+          'SERVICE_UNAVAILABLE',
+          'Database is temporarily unavailable.',
+        );
+      }
+      if (serviceAccountId) {
+        serviceAccountCache.set(serviceId, {
+          accountId: serviceAccountId,
+          expiresAt: nowMs + SERVICE_GRANT_CACHE_TTL_MS,
+        });
+      }
     }
 
     if (!serviceAccountId) {

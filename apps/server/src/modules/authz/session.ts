@@ -124,7 +124,8 @@ export async function validateAndTouchSession(
              absolute_expires_at,
              NOW() + ($2::text || ' minutes')::interval
            )
-       WHERE session_id = $1::uuid`,
+       WHERE session_id = $1::uuid
+         AND last_auth_activity < NOW() - INTERVAL '30 seconds'`,
       [row.session_id, String(SESSION_IDLE_MINUTES)],
     );
   }

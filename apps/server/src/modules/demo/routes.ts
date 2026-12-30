@@ -7,8 +7,6 @@ import type { ErrorEnvelope } from '@learntrace/shared';
 import type { FastifyInstance } from 'fastify';
 import type { DbPools } from '../../db/pools.js';
 import { withRlsTransaction } from '../../db/rls.js';
-import { createAnalyticsWorkerHooks } from '../../worker/default-hooks.js';
-import { drainWorkerQueue } from '../../worker/loop.js';
 import type { AuthMiddleware } from '../authz/middleware.js';
 import { recomputeCohortItemStatistics } from '../cohort/service.js';
 import { ingestRegradeCorrection } from '../ingestion/service.js';
@@ -181,10 +179,9 @@ export async function registerDemoRoutes<TServer extends http.Server | https.Ser
           reason: 'Answer key corrected on Q012 (7/20 -> 8/20)',
           replacement: { is_correct: false },
         });
-        await drainWorkerQueue(pools, createAnalyticsWorkerHooks());
       }
 
-      // Ensure synchronous consistency even if background startWorkerLoop claimed the job.
+      // Recompute FAM_Q012 synchronously without draining unrelated load-test jobs.
       await withRlsTransaction(pools.worker, { role: 'worker' }, async (client) => {
         const cohortRes = await client.query<{ cohort_id: string }>(
           `SELECT cohort_id FROM cohorts WHERE cohort_code = 'AI101-2026-F1' LIMIT 1`,
