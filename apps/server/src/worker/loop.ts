@@ -164,11 +164,10 @@ export function startWorkerLoop(
 
   const runLoop = async (): Promise<void> => {
     while (!stopped) {
+      let processed = false;
       try {
         const res = await runWorkerTick(pools, hooks);
-        if (res.processed) {
-          continue;
-        }
+        processed = res.processed;
       } catch {
         // Keep bounded loop resilient across transient DB errors.
       }
@@ -176,7 +175,7 @@ export function startWorkerLoop(
         break;
       }
       await new Promise<void>((resolve) => {
-        setTimeout(resolve, intervalMs);
+        setTimeout(resolve, processed ? 50 : intervalMs);
       });
     }
   };

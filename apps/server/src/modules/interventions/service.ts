@@ -104,7 +104,7 @@ const courseVersionConceptsCache = new Map<
   { value: OrderedConceptRow[]; expiresAt: number }
 >();
 
-const DASHBOARD_CACHE_TTL_MS = 1_500;
+const DASHBOARD_CACHE_TTL_MS = 5_000;
 const cohortAlertsCache = new Map<string, { value: unknown; expiresAt: number }>();
 const cohortHeatmapCache = new Map<string, { value: unknown; expiresAt: number }>();
 

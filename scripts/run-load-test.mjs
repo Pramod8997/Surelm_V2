@@ -166,7 +166,7 @@ async function createLoadTestSessions(appUrl, pepper) {
     for (const acc of accountsRes.rows) {
       const sid = randomBytes(32).toString('base64url');
       const tokenHash = createHash('sha256').update(`${pepper}:${sid}`, 'utf8').digest();
-      const csrf = createHmac('sha256', pepper).update(sid, 'utf8').digest('base64url');
+      const csrf = createHmac('sha256', pepper).update(`csrf:${sid}`, 'utf8').digest('base64url');
       const csrfHash = createHash('sha256').update(csrf, 'utf8').digest();
 
       await client.query(
@@ -420,6 +420,8 @@ async function main() {
           '-d',
           '--name',
           containerName,
+          '--tmpfs',
+          '/var/lib/postgresql/data:rw,size=512m',
           '-p',
           `127.0.0.1:${pgPort}:5432`,
           '-e',

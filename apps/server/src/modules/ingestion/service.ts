@@ -118,7 +118,6 @@ const enrollmentStatusPayloadSchema = z
   .strict();
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const itemIdCache = new Map<string, string>();
 
 function parseValidatedPayload(eventType: IngestionEventType, rawPayload: Record<string, unknown>) {
   switch (eventType) {
@@ -178,32 +177,65 @@ async function resolveLessonId(
   return lessonId;
 }
 
-async function resolveItemId(
+async function resolveDuplicateOrConflict(
   client: PoolClient,
-  courseVersionId: string,
-  questionRef: string,
-  questionVersion: number,
-): Promise<string> {
-  const cacheKey = `${courseVersionId}:${questionRef}:${String(questionVersion)}`;
-  const cached = itemIdCache.get(cacheKey);
-  if (cached) {
-    return cached;
-  }
-  const res = await client.query<{ item_id: string }>(
-    `SELECT item_id
-     FROM items
-     WHERE course_version_id = $1::uuid
-       AND (item_id::text = $2 OR item_code = $2)
-       AND item_version = $3
+  serviceId: string,
+  eventId: string,
+  payloadSha256: Buffer,
+  requestId: string,
+): Promise<IngestEventResult> {
+  const existingRes = await client.query<{
+    event_pk: string;
+    received_at: Date;
+    processed_at: Date | null;
+    payload_sha256: Buffer;
+  }>(
+    `SELECT event_pk, received_at, processed_at, payload_sha256
+     FROM learning_events
+     WHERE source_id = $1 AND event_id = $2
      LIMIT 1`,
-    [courseVersionId, questionRef, questionVersion],
+    [serviceId, eventId],
   );
-  const itemId = res.rows[0]?.item_id;
-  if (!itemId) {
-    throw new HttpStatusError(422, 'UNKNOWN_ITEM', 'Referenced item does not exist in course.');
+  const existing = existingRes.rows[0];
+  if (!existing) {
+    throw new Error('Conflict detected on learning_events without existing row');
   }
-  itemIdCache.set(cacheKey, itemId);
-  return itemId;
+
+  const samePayload =
+    existing.payload_sha256.length === payloadSha256.length &&
+    timingSafeEqual(existing.payload_sha256, payloadSha256);
+
+  if (samePayload) {
+    return {
+      statusCode: 200,
+      body: {
+        receipt_id: existing.event_pk,
+        event_id: eventId,
+        received_at: existing.received_at.toISOString(),
+        status: existing.processed_at ? 'processed' : 'queued',
+        duplicate: true,
+      },
+    };
+  }
+
+  await recordAuditLog(client, {
+    requestId,
+    actorAlias: serviceId,
+    action: 'ingestion.event',
+    resourceRef: `event:${eventId}`,
+    decision: 'conflict',
+    reasonCode: 'CONFLICT_PAYLOAD_MISMATCH',
+  });
+
+  return {
+    statusCode: 200,
+    body: {
+      receipt_id: '__CONFLICT__',
+      event_id: eventId,
+      received_at: '',
+      status: 'conflict',
+    },
+  };
 }
 
 /**
@@ -238,119 +270,33 @@ export async function ingestLmsEvent(
     pools.academicWrites,
     { role: 'lms_service', accountId: serviceAccountId, serviceId },
     async (client) => {
-      const preflightRes = await client.query<{
-        enrollment_id: string | null;
-        course_version_id: string | null;
-        requirement_version: number | null;
-        existing_event_pk: string | null;
-        existing_received_at: Date | null;
-        existing_processed_at: Date | null;
-        existing_payload_sha256: Buffer | null;
-      }>(
-        `WITH lock_acq AS (
-           SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))
-         ),
-         enr AS (
-           SELECT e.enrollment_id, e.course_version_id, e.requirement_version
-           FROM lock_acq, enrollments e
-           JOIN course_versions cv ON cv.course_version_id = e.course_version_id
-           JOIN courses co ON co.course_id = cv.course_id
-           WHERE (e.enrollment_id::text = $3 OR e.source_enrollment_id = $3)
-             AND (co.course_id::text = $4 OR co.course_code = $4)
-           LIMIT 1
-         ),
-         ex AS (
-           SELECT le.event_pk, le.received_at, le.processed_at, le.payload_sha256
-           FROM lock_acq, learning_events le
-           WHERE le.source_id = $1 AND le.event_id = $2
-           LIMIT 1
-         )
-         SELECT
-           (SELECT enrollment_id FROM enr) AS enrollment_id,
-           (SELECT course_version_id FROM enr) AS course_version_id,
-           (SELECT requirement_version FROM enr) AS requirement_version,
-           (SELECT event_pk FROM ex) AS existing_event_pk,
-           (SELECT received_at FROM ex) AS existing_received_at,
-           (SELECT processed_at FROM ex) AS existing_processed_at,
-           (SELECT payload_sha256 FROM ex) AS existing_payload_sha256`,
-        [serviceId, input.event_id, input.enrollment_id, input.course_id],
-      );
-      const preflight = preflightRes.rows[0];
-      if (
-        !preflight?.enrollment_id ||
-        !preflight.course_version_id ||
-        preflight.requirement_version === null
-      ) {
-        throw new HttpStatusError(
-          403,
-          'FORBIDDEN_ENROLLMENT',
-          'Enrollment does not exist or is outside authorized course.',
-        );
-      }
-
-      const enrollment = {
-        enrollment_id: preflight.enrollment_id,
-        course_version_id: preflight.course_version_id,
-        requirement_version: preflight.requirement_version,
-      };
-
-      if (
-        preflight.existing_event_pk &&
-        preflight.existing_received_at &&
-        preflight.existing_payload_sha256
-      ) {
-        const samePayload =
-          preflight.existing_payload_sha256.length === payloadSha256.length &&
-          timingSafeEqual(preflight.existing_payload_sha256, payloadSha256);
-
-        if (samePayload) {
-          return {
-            statusCode: 200,
-            body: {
-              receipt_id: preflight.existing_event_pk,
-              event_id: input.event_id,
-              received_at: preflight.existing_received_at.toISOString(),
-              status: preflight.existing_processed_at ? 'processed' : 'queued',
-              duplicate: true,
-            },
-          };
-        }
-
-        await recordAuditLog(client, {
-          requestId,
-          actorAlias: serviceId,
-          action: 'ingestion.event',
-          resourceRef: `event:${input.event_id}`,
-          decision: 'conflict',
-          reasonCode: 'CONFLICT_PAYLOAD_MISMATCH',
-        });
-
-        return {
-          statusCode: 200,
-          body: {
-            receipt_id: '__CONFLICT__',
-            event_id: input.event_id,
-            received_at: '',
-            status: 'conflict',
-          },
-        };
-      }
-
       if (validatedPayload.type === 'question_answered') {
         const d = validatedPayload.data;
-        const itemId = await resolveItemId(
-          client,
-          enrollment.course_version_id,
-          d.question_id,
-          d.question_version,
-        );
-
-        const qaFirstRes = await client.query<{
-          event_pk: string;
-          received_at: Date;
-          attempt_pk: string;
+        const qaRes = await client.query<{
+          enrollment_id: string | null;
+          item_id: string | null;
+          event_pk: string | null;
+          received_at: Date | null;
+          attempt_pk: string | null;
         }>(
-          `WITH ins_event AS (
+          `WITH enr AS (
+             SELECT e.enrollment_id, e.course_version_id
+             FROM enrollments e
+             JOIN course_versions cv ON cv.course_version_id = e.course_version_id
+             JOIN courses co ON co.course_id = cv.course_id
+             WHERE (e.enrollment_id::text = $1 OR e.source_enrollment_id = $1)
+               AND (co.course_id::text = $2 OR co.course_code = $2)
+             LIMIT 1
+           ),
+           itm AS (
+             SELECT i.item_id
+             FROM enr
+             JOIN items i ON i.course_version_id = enr.course_version_id
+             WHERE (i.item_id::text = $3 OR i.item_code = $3)
+               AND i.item_version = $4
+             LIMIT 1
+           ),
+           ins_event AS (
              INSERT INTO learning_events (
                source_id,
                event_id,
@@ -361,26 +307,35 @@ export async function ingestLmsEvent(
                provenance,
                payload_sha256,
                payload
-             ) VALUES ($1, $2, $3::uuid, $4, $5, $6::timestamptz, 'lms_verified', $7, $8::jsonb)
-             RETURNING event_pk, received_at
+             )
+             SELECT $5, $6, enr.enrollment_id, $7, $8, $9::timestamptz, 'lms_verified', $10, $11::jsonb
+             FROM enr, itm
+             ON CONFLICT (source_id, event_id) DO NOTHING
+             RETURNING event_pk, received_at, enrollment_id
            ),
            ins_attempt AS (
              INSERT INTO assessment_attempts (
                enrollment_id, assessment_version, source_attempt_id, status
-             ) VALUES ($3::uuid, $9, $10, 'in_progress')
+             )
+             SELECT ins_event.enrollment_id, $12, $13, 'in_progress'
+             FROM ins_event
              ON CONFLICT (enrollment_id, assessment_version, source_attempt_id) DO UPDATE
                SET source_attempt_id = EXCLUDED.source_attempt_id
              RETURNING attempt_pk
            )
            SELECT
-             ins_event.event_pk,
-             ins_event.received_at,
-             ins_attempt.attempt_pk
-           FROM ins_event, ins_attempt`,
+             (SELECT enrollment_id FROM enr) AS enrollment_id,
+             (SELECT item_id FROM itm) AS item_id,
+             (SELECT event_pk FROM ins_event) AS event_pk,
+             (SELECT received_at FROM ins_event) AS received_at,
+             (SELECT attempt_pk FROM ins_attempt) AS attempt_pk`,
           [
+            input.enrollment_id,
+            input.course_id,
+            d.question_id,
+            d.question_version,
             serviceId,
             input.event_id,
-            enrollment.enrollment_id,
             input.event_type,
             input.schema_version,
             input.occurred_at,
@@ -391,9 +346,29 @@ export async function ingestLmsEvent(
           ],
         );
 
-        const qaEvent = qaFirstRes.rows[0];
-        if (!qaEvent) {
-          throw new Error('Failed to insert question_answered event');
+        const row = qaRes.rows[0];
+        if (!row?.enrollment_id) {
+          throw new HttpStatusError(
+            403,
+            'FORBIDDEN_ENROLLMENT',
+            'Enrollment does not exist or is outside authorized course.',
+          );
+        }
+        if (!row.item_id) {
+          throw new HttpStatusError(
+            422,
+            'UNKNOWN_ITEM',
+            'Referenced item does not exist in course.',
+          );
+        }
+        if (!row.event_pk || !row.received_at || !row.attempt_pk) {
+          return resolveDuplicateOrConflict(
+            client,
+            serviceId,
+            input.event_id,
+            payloadSha256,
+            requestId,
+          );
         }
 
         await client.query(
@@ -412,9 +387,8 @@ export async function ingestLmsEvent(
                is_independent,
                source_event_pk,
                occurred_at
-             ) VALUES (
-               $1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9, $10, FALSE, $11::uuid, $12::timestamptz
              )
+             VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9, $10, FALSE, $11::uuid, $12::timestamptz)
              ON CONFLICT (attempt_pk, item_id, response_revision) DO NOTHING
            )
            INSERT INTO processing_jobs (
@@ -424,7 +398,8 @@ export async function ingestLmsEvent(
              actor_account_id,
              payload,
              status
-           ) VALUES (
+           )
+           VALUES (
              $13,
              'process_event',
              $2::uuid,
@@ -433,9 +408,9 @@ export async function ingestLmsEvent(
              'pending'
            )`,
           [
-            qaEvent.attempt_pk,
-            enrollment.enrollment_id,
-            itemId,
+            row.attempt_pk,
+            row.enrollment_id,
+            row.item_id,
             d.response_revision,
             d.is_correct,
             d.response_time_seconds ?? null,
@@ -443,23 +418,46 @@ export async function ingestLmsEvent(
             d.answer_revealed,
             d.feedback_given,
             input.session_id,
-            qaEvent.event_pk,
+            row.event_pk,
             input.occurred_at,
-            `event:${qaEvent.event_pk}`,
+            `event:${row.event_pk}`,
             serviceAccountId,
-            JSON.stringify({ event_pk: qaEvent.event_pk, event_type: input.event_type }),
+            JSON.stringify({ event_pk: row.event_pk, event_type: input.event_type }),
           ],
         );
 
         return {
           statusCode: 202,
           body: {
-            receipt_id: qaEvent.event_pk,
+            receipt_id: row.event_pk,
             event_id: input.event_id,
-            received_at: qaEvent.received_at.toISOString(),
+            received_at: row.received_at.toISOString(),
             status: 'queued',
           },
         };
+      }
+
+      const preflightRes = await client.query<{
+        enrollment_id: string;
+        course_version_id: string;
+        requirement_version: number;
+      }>(
+        `SELECT e.enrollment_id, e.course_version_id, e.requirement_version
+         FROM enrollments e
+         JOIN course_versions cv ON cv.course_version_id = e.course_version_id
+         JOIN courses co ON co.course_id = cv.course_id
+         WHERE (e.enrollment_id::text = $1 OR e.source_enrollment_id = $1)
+           AND (co.course_id::text = $2 OR co.course_code = $2)
+         LIMIT 1`,
+        [input.enrollment_id, input.course_id],
+      );
+      const enrollment = preflightRes.rows[0];
+      if (!enrollment) {
+        throw new HttpStatusError(
+          403,
+          'FORBIDDEN_ENROLLMENT',
+          'Enrollment does not exist or is outside authorized course.',
+        );
       }
 
       const insertEventRes = await client.query<{ event_pk: string; received_at: Date }>(
@@ -474,6 +472,7 @@ export async function ingestLmsEvent(
            payload_sha256,
            payload
          ) VALUES ($1, $2, $3::uuid, $4, $5, $6::timestamptz, 'lms_verified', $7, $8::jsonb)
+         ON CONFLICT (source_id, event_id) DO NOTHING
          RETURNING event_pk, received_at`,
         [
           serviceId,
@@ -488,7 +487,13 @@ export async function ingestLmsEvent(
       );
       const insertedEvent = insertEventRes.rows[0];
       if (!insertedEvent) {
-        throw new Error('Failed to insert learning_events row');
+        return resolveDuplicateOrConflict(
+          client,
+          serviceId,
+          input.event_id,
+          payloadSha256,
+          requestId,
+        );
       }
 
       switch (validatedPayload.type) {
