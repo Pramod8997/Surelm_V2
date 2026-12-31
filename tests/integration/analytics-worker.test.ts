@@ -58,6 +58,14 @@ describe('Milestone 3 Feature 2: Cohort Normalization, Alert Engine & Worker Ana
       );
       const ids = idsRes.rows[0]!;
 
+      // Ensure L001-L003 alerts start open regardless of Vitest sequential file execution order.
+      await client.query(
+        `UPDATE alerts
+         SET status = 'open', prior_active_status = NULL
+         WHERE alert_id = ANY($1::uuid[])`,
+        [[ids.l001_alert_id, ids.l002_alert_id, ids.l003_alert_id]],
+      );
+
       // Test 52: N=19 learners with 10 failures (52.6%) -> 'uncertain', does not suppress alerts
       const famUncertain = `FAM_UNC_${randomUUID().slice(0, 8)}`;
       const uncItemId = randomUUID();
