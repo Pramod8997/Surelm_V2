@@ -345,7 +345,11 @@ export async function ingestLmsEvent(
           d.question_version,
         );
 
-        const qaRes = await client.query<{ event_pk: string; received_at: Date }>(
+        const qaFirstRes = await client.query<{
+          event_pk: string;
+          received_at: Date;
+          attempt_pk: string;
+        }>(
           `WITH ins_event AS (
              INSERT INTO learning_events (
                source_id,
@@ -367,8 +371,33 @@ export async function ingestLmsEvent(
              ON CONFLICT (enrollment_id, assessment_version, source_attempt_id) DO UPDATE
                SET source_attempt_id = EXCLUDED.source_attempt_id
              RETURNING attempt_pk
-           ),
-           ins_resp AS (
+           )
+           SELECT
+             ins_event.event_pk,
+             ins_event.received_at,
+             ins_attempt.attempt_pk
+           FROM ins_event, ins_attempt`,
+          [
+            serviceId,
+            input.event_id,
+            enrollment.enrollment_id,
+            input.event_type,
+            input.schema_version,
+            input.occurred_at,
+            payloadSha256,
+            JSON.stringify(input.payload),
+            d.assessment_version,
+            d.attempt_id,
+          ],
+        );
+
+        const qaEvent = qaFirstRes.rows[0];
+        if (!qaEvent) {
+          throw new Error('Failed to insert question_answered event');
+        }
+
+        await client.query(
+          `WITH ins_resp AS (
              INSERT INTO item_responses (
                attempt_pk,
                enrollment_id,
@@ -383,54 +412,29 @@ export async function ingestLmsEvent(
                is_independent,
                source_event_pk,
                occurred_at
+             ) VALUES (
+               $1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7, $8, $9, $10, FALSE, $11::uuid, $12::timestamptz
              )
-             SELECT
-               ins_attempt.attempt_pk,
-               $3::uuid,
-               $11::uuid,
-               $12,
-               $13,
-               $14,
-               $15,
-               $16,
-               $17,
-               $18,
-               FALSE,
-               ins_event.event_pk,
-               $6::timestamptz
-             FROM ins_event, ins_attempt
              ON CONFLICT (attempt_pk, item_id, response_revision) DO NOTHING
-           ),
-           ins_job AS (
-             INSERT INTO processing_jobs (
-               processing_key,
-               job_type,
-               enrollment_id,
-               actor_account_id,
-               payload,
-               status
-             )
-             SELECT
-               'event:' || ins_event.event_pk::text,
-               'process_event',
-               $3::uuid,
-               $19::uuid,
-               jsonb_build_object('event_pk', ins_event.event_pk::text, 'event_type', $4::text),
-               'pending'
-             FROM ins_event
            )
-           SELECT event_pk, received_at FROM ins_event`,
+           INSERT INTO processing_jobs (
+             processing_key,
+             job_type,
+             enrollment_id,
+             actor_account_id,
+             payload,
+             status
+           ) VALUES (
+             $13,
+             'process_event',
+             $2::uuid,
+             $14::uuid,
+             $15::jsonb,
+             'pending'
+           )`,
           [
-            serviceId,
-            input.event_id,
+            qaEvent.attempt_pk,
             enrollment.enrollment_id,
-            input.event_type,
-            input.schema_version,
-            input.occurred_at,
-            payloadSha256,
-            JSON.stringify(input.payload),
-            d.assessment_version,
-            d.attempt_id,
             itemId,
             d.response_revision,
             d.is_correct,
@@ -439,14 +443,14 @@ export async function ingestLmsEvent(
             d.answer_revealed,
             d.feedback_given,
             input.session_id,
+            qaEvent.event_pk,
+            input.occurred_at,
+            `event:${qaEvent.event_pk}`,
             serviceAccountId,
+            JSON.stringify({ event_pk: qaEvent.event_pk, event_type: input.event_type }),
           ],
         );
 
-        const qaEvent = qaRes.rows[0];
-        if (!qaEvent) {
-          throw new Error('Failed to insert question_answered event');
-        }
         return {
           statusCode: 202,
           body: {

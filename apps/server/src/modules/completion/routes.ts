@@ -36,43 +36,37 @@ export async function registerCompletionRoutes<TServer extends http.Server | htt
         pools.interactiveReads,
         { role: rlsRole, accountId: ctx.accountId },
         async (client) => {
-          const enrRes = await client.query<{
+          const res = await client.query<{
             enrollment_id: string;
             requirement_version: number;
-            course_version_id: string;
+            status: CompletionStatus | null;
+            checklist_snapshot: Partial<ChecklistSnapshot> | null;
           }>(
-            `SELECT enrollment_id, requirement_version, course_version_id
-             FROM enrollments
-             WHERE enrollment_id::text = $1 OR source_enrollment_id = $1
+            `SELECT e.enrollment_id,
+                    e.requirement_version,
+                    cc.status,
+                    cc.checklist_snapshot
+             FROM enrollments e
+             LEFT JOIN course_completion cc
+               ON cc.enrollment_id = e.enrollment_id
+              AND cc.requirement_version = e.requirement_version
+             WHERE e.enrollment_id::text = $1 OR e.source_enrollment_id = $1
              LIMIT 1`,
             [request.params.id],
           );
-          const enr = enrRes.rows[0];
-          if (!enr) {
+          const row = res.rows[0];
+          if (!row) {
             return null;
           }
 
-          const compRes = await client.query<{
-            status: CompletionStatus;
-            checklist_snapshot: Partial<ChecklistSnapshot>;
-          }>(
-            `SELECT status, checklist_snapshot
-             FROM course_completion
-             WHERE enrollment_id = $1::uuid
-               AND requirement_version = $2
-             LIMIT 1`,
-            [enr.enrollment_id, enr.requirement_version],
-          );
-          const comp = compRes.rows[0];
-
           return {
-            enrollment_id: enr.enrollment_id,
-            requirement_version: enr.requirement_version,
-            completion_status: comp?.status ?? ('in_progress' as const),
+            enrollment_id: row.enrollment_id,
+            requirement_version: row.requirement_version,
+            completion_status: row.status ?? ('in_progress' as const),
             checklist: {
-              lessons_verified: comp?.checklist_snapshot.lessons_verified ?? false,
-              quiz_passed: comp?.checklist_snapshot.quiz_passed ?? false,
-              assignment_accepted: comp?.checklist_snapshot.assignment_accepted ?? false,
+              lessons_verified: row.checklist_snapshot?.lessons_verified ?? false,
+              quiz_passed: row.checklist_snapshot?.quiz_passed ?? false,
+              assignment_accepted: row.checklist_snapshot?.assignment_accepted ?? false,
             },
             as_of: new Date().toISOString(),
           };

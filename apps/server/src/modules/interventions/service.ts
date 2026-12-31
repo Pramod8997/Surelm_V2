@@ -91,6 +91,28 @@ async function resolveInstructorCohort(
 
 const accountAliasCache = new Map<string, string>();
 
+interface OrderedConceptRow {
+  concept_id: string;
+  concept_key: string;
+  display_name: string;
+  concept_version: number;
+}
+
+const CONCEPTS_CACHE_TTL_MS = 60_000;
+const courseVersionConceptsCache = new Map<
+  string,
+  { value: OrderedConceptRow[]; expiresAt: number }
+>();
+
+const DASHBOARD_CACHE_TTL_MS = 1_500;
+const cohortAlertsCache = new Map<string, { value: unknown; expiresAt: number }>();
+const cohortHeatmapCache = new Map<string, { value: unknown; expiresAt: number }>();
+
+function invalidateCohortDashboardCache(): void {
+  cohortAlertsCache.clear();
+  cohortHeatmapCache.clear();
+}
+
 async function resolveAccountAliases(
   pools: DbPools,
   accountIds: readonly string[],
@@ -210,6 +232,48 @@ export async function getCohortAlerts(
         return null;
       }
 
+      const cacheKey = `${accountId}:${cohort.cohort_id}:${JSON.stringify({
+        status: filters.status ?? null,
+        type: filters.type ?? null,
+        conceptId: filters.conceptId ?? null,
+        priority: filters.priority ?? null,
+        cursor: filters.cursor ?? null,
+        limit: pageLimit,
+      })}`;
+      const cached = cohortAlertsCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        return {
+          cachedResponse: cached.value,
+          cacheKey,
+          cohort_id: cohort.cohort_id,
+          shared_content_issues: [] as Array<{
+            alert_id: string;
+            item_family_id: string;
+            failure_rate: number;
+            sample_size: number;
+            status: string;
+          }>,
+          pageRows: [] as Array<{
+            alert_id: string;
+            learner_account_id: string;
+            source_enrollment_id: string;
+            concept_id: string | null;
+            concept_name: string;
+            detection_type: string;
+            priority: string;
+            priority_rank: number;
+            status: string;
+            mastery_estimate: number | null;
+            distinct_missed: number | null;
+            distinct_total: number | null;
+            cohort_failure_rate: number | null;
+            pending_recompute: boolean;
+            updated_at: Date;
+          }>,
+          next_cursor: null as string | null,
+        };
+      }
+
       const sharedRes = await client.query<{
         alert_id: string;
         item_family_id: string;
@@ -281,7 +345,22 @@ export async function getCohortAlerts(
         pending_recompute: boolean;
         updated_at: Date;
       }>(
-        `SELECT
+        `WITH concept_rates AS (
+           SELECT ic.concept_id, AVG(cis.failure_rate) AS cohort_failure_rate
+           FROM cohort_item_statistics cis
+           JOIN items i ON i.item_family_id = cis.item_family_id
+           JOIN item_concepts ic ON ic.item_id = i.item_id
+           WHERE cis.cohort_id = $1::uuid
+           GROUP BY ic.concept_id
+         ),
+         pending_enrollments AS (
+           SELECT DISTINCT pj.enrollment_id
+           FROM processing_jobs pj
+           JOIN enrollments pe ON pe.enrollment_id = pj.enrollment_id
+           WHERE pe.cohort_id = $1::uuid
+             AND pj.status IN ('pending', 'running', 'failed')
+         )
+         SELECT
            a.alert_id,
            e.learner_account_id,
            e.source_enrollment_id,
@@ -294,26 +373,16 @@ export async function getCohortAlerts(
            lcs.mastery_p AS mastery_estimate,
            lcs.distinct_missed_cnt AS distinct_missed,
            lcs.independent_count AS distinct_total,
-           (
-             SELECT COALESCE(AVG(cis.failure_rate), 0.08)
-             FROM items i
-             JOIN item_concepts ic ON ic.item_id = i.item_id
-             JOIN cohort_item_statistics cis
-               ON cis.cohort_id = a.cohort_id AND cis.item_family_id = i.item_family_id
-             WHERE ic.concept_id = a.concept_id
-           ) AS cohort_failure_rate,
-           EXISTS (
-             SELECT 1
-             FROM processing_jobs pj
-             WHERE pj.enrollment_id = a.enrollment_id
-               AND pj.status IN ('pending', 'running', 'failed')
-           ) AS pending_recompute,
+           COALESCE(cr.cohort_failure_rate, 0.08) AS cohort_failure_rate,
+           (pend.enrollment_id IS NOT NULL) AS pending_recompute,
            a.updated_at
          FROM alerts a
          JOIN enrollments e ON e.enrollment_id = a.enrollment_id
          LEFT JOIN concepts c ON c.concept_id = a.concept_id
          LEFT JOIN learner_concept_state lcs
            ON lcs.enrollment_id = a.enrollment_id AND lcs.concept_id = a.concept_id
+         LEFT JOIN concept_rates cr ON cr.concept_id = a.concept_id
+         LEFT JOIN pending_enrollments pend ON pend.enrollment_id = a.enrollment_id
          WHERE ${conditions.join(' AND ')}
          ORDER BY a.priority_rank DESC, a.updated_at DESC, a.alert_id DESC
          LIMIT ${limitParam}`,
@@ -333,6 +402,8 @@ export async function getCohortAlerts(
           : null;
 
       return {
+        cachedResponse: null as unknown,
+        cacheKey,
         cohort_id: cohort.cohort_id,
         shared_content_issues: sharedRes.rows.map((r) => ({
           alert_id: r.alert_id,
@@ -351,12 +422,7 @@ export async function getCohortAlerts(
     return null;
   }
 
-  const aliases = await resolveAccountAliases(
-    pools,
-    pageData.pageRows.map((r) => r.learner_account_id),
-  );
-
-  return {
+  const buildAlertsResponse = (aliases: Map<string, string>) => ({
     cohort_id: pageData.cohort_id,
     shared_content_issues: pageData.shared_content_issues,
     cases: pageData.pageRows.map((r) => ({
@@ -375,7 +441,23 @@ export async function getCohortAlerts(
       updated_at: r.updated_at.toISOString(),
     })),
     next_cursor: pageData.next_cursor,
-  };
+  });
+
+  if (pageData.cachedResponse) {
+    return pageData.cachedResponse as ReturnType<typeof buildAlertsResponse>;
+  }
+
+  const aliases = await resolveAccountAliases(
+    pools,
+    pageData.pageRows.map((r) => r.learner_account_id),
+  );
+
+  const response = buildAlertsResponse(aliases);
+  cohortAlertsCache.set(pageData.cacheKey, {
+    value: response,
+    expiresAt: Date.now() + DASHBOARD_CACHE_TTL_MS,
+  });
+  return response;
 }
 
 /**
@@ -396,94 +478,164 @@ export async function getCohortHeatmap(
         return null;
       }
 
-      const conceptsRes = await client.query<{
-        concept_id: string;
-        concept_key: string;
-        display_name: string;
-        concept_version: number;
-      }>(
-        `SELECT concept_id, concept_key, display_name, concept_version
-         FROM concepts
-         WHERE course_version_id = $1::uuid
-           AND ($2::integer IS NULL OR concept_version = $2)
-         ORDER BY concept_key ASC`,
-        [cohort.course_version_id, conceptVersion ?? null],
-      );
-
-      const edgesRes = await client.query<{
-        concept_id: string;
-        prerequisite_id: string;
-      }>(
-        `SELECT concept_id, prerequisite_id
-         FROM concept_prerequisites
-         WHERE course_version_id = $1::uuid`,
-        [cohort.course_version_id],
-      );
-
-      const conceptMap = new Map(conceptsRes.rows.map((c) => [c.concept_id, c]));
-      const inDegree = new Map<string, number>();
-      const dependents = new Map<string, string[]>();
-      for (const c of conceptsRes.rows) {
-        inDegree.set(c.concept_id, 0);
-        dependents.set(c.concept_id, []);
+      const cacheKey = `${accountId}:${cohort.cohort_id}:${conceptVersion ?? 'all'}`;
+      const cached = cohortHeatmapCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        return {
+          cachedResponse: cached.value,
+          cacheKey,
+          cohort_id: cohort.cohort_id,
+          orderedConcepts: [] as OrderedConceptRow[],
+          learnersRes: [] as Array<{
+            enrollment_id: string;
+            learner_account_id: string;
+            source_enrollment_id: string;
+          }>,
+          stateLookup: new Map<
+            string,
+            {
+              enrollment_id: string;
+              concept_id: string;
+              mastery_p: number;
+              state_label: string;
+              independent_count: number;
+            }
+          >(),
+          shared_content_issues: [] as Array<{
+            item_family_id: string;
+            failure_rate: number;
+            independent_learners: number;
+            baseline_status: string;
+          }>,
+        };
       }
-      for (const e of edgesRes.rows) {
-        if (conceptMap.has(e.concept_id) && conceptMap.has(e.prerequisite_id)) {
-          inDegree.set(e.concept_id, (inDegree.get(e.concept_id) ?? 0) + 1);
-          dependents.get(e.prerequisite_id)?.push(e.concept_id);
+
+      const conceptCacheKey = `${cohort.course_version_id}:${conceptVersion ?? 'all'}`;
+      const cachedConcepts = courseVersionConceptsCache.get(conceptCacheKey);
+      let orderedConcepts: OrderedConceptRow[];
+      if (cachedConcepts && cachedConcepts.expiresAt > Date.now()) {
+        orderedConcepts = cachedConcepts.value;
+      } else {
+        const conceptsRes = await client.query<OrderedConceptRow>(
+          `SELECT concept_id, concept_key, display_name, concept_version
+           FROM concepts
+           WHERE course_version_id = $1::uuid
+             AND ($2::integer IS NULL OR concept_version = $2)
+           ORDER BY concept_key ASC`,
+          [cohort.course_version_id, conceptVersion ?? null],
+        );
+
+        const edgesRes = await client.query<{
+          concept_id: string;
+          prerequisite_id: string;
+        }>(
+          `SELECT concept_id, prerequisite_id
+           FROM concept_prerequisites
+           WHERE course_version_id = $1::uuid`,
+          [cohort.course_version_id],
+        );
+
+        const conceptMap = new Map(conceptsRes.rows.map((c) => [c.concept_id, c]));
+        const inDegree = new Map<string, number>();
+        const dependents = new Map<string, string[]>();
+        for (const c of conceptsRes.rows) {
+          inDegree.set(c.concept_id, 0);
+          dependents.set(c.concept_id, []);
         }
-      }
-      const queue = [...inDegree.entries()].filter(([, deg]) => deg === 0).map(([id]) => id);
-      const orderedConcepts: typeof conceptsRes.rows = [];
-      while (queue.length > 0) {
-        const id = queue.shift()!;
-        const c = conceptMap.get(id);
-        if (c) {
-          orderedConcepts.push(c);
-        }
-        for (const dep of dependents.get(id) ?? []) {
-          const next = (inDegree.get(dep) ?? 1) - 1;
-          inDegree.set(dep, next);
-          if (next === 0) {
-            queue.push(dep);
+        for (const e of edgesRes.rows) {
+          if (conceptMap.has(e.concept_id) && conceptMap.has(e.prerequisite_id)) {
+            inDegree.set(e.concept_id, (inDegree.get(e.concept_id) ?? 0) + 1);
+            dependents.get(e.prerequisite_id)?.push(e.concept_id);
           }
         }
-      }
-      for (const c of conceptsRes.rows) {
-        if (!orderedConcepts.some((oc) => oc.concept_id === c.concept_id)) {
-          orderedConcepts.push(c);
+        const queue = [...inDegree.entries()].filter(([, deg]) => deg === 0).map(([id]) => id);
+        orderedConcepts = [];
+        while (queue.length > 0) {
+          const id = queue.shift()!;
+          const c = conceptMap.get(id);
+          if (c) {
+            orderedConcepts.push(c);
+          }
+          for (const dep of dependents.get(id) ?? []) {
+            const next = (inDegree.get(dep) ?? 1) - 1;
+            inDegree.set(dep, next);
+            if (next === 0) {
+              queue.push(dep);
+            }
+          }
+        }
+        for (const c of conceptsRes.rows) {
+          if (!orderedConcepts.some((oc) => oc.concept_id === c.concept_id)) {
+            orderedConcepts.push(c);
+          }
+        }
+        if (orderedConcepts.length > 0) {
+          courseVersionConceptsCache.set(conceptCacheKey, {
+            value: orderedConcepts,
+            expiresAt: Date.now() + CONCEPTS_CACHE_TTL_MS,
+          });
         }
       }
 
-      const learnersRes = await client.query<{
+      const learnerStatesRes = await client.query<{
         enrollment_id: string;
         learner_account_id: string;
         source_enrollment_id: string;
+        concept_id: string | null;
+        mastery_p: number | null;
+        state_label: string | null;
+        independent_count: number | null;
       }>(
-        `SELECT e.enrollment_id, e.learner_account_id, e.source_enrollment_id
+        `SELECT e.enrollment_id,
+                e.learner_account_id,
+                e.source_enrollment_id,
+                lcs.concept_id,
+                lcs.mastery_p,
+                lcs.state_label,
+                lcs.independent_count
          FROM enrollments e
+         LEFT JOIN learner_concept_state lcs ON lcs.enrollment_id = e.enrollment_id
          WHERE e.cohort_id = $1::uuid
          ORDER BY e.source_enrollment_id ASC`,
         [cohort.cohort_id],
       );
 
-      const statesRes = await client.query<{
-        enrollment_id: string;
-        concept_id: string;
-        mastery_p: number;
-        state_label: string;
-        independent_count: number;
-      }>(
-        `SELECT lcs.enrollment_id, lcs.concept_id, lcs.mastery_p, lcs.state_label, lcs.independent_count
-         FROM learner_concept_state lcs
-         JOIN enrollments e ON e.enrollment_id = lcs.enrollment_id
-         WHERE e.cohort_id = $1::uuid`,
-        [cohort.cohort_id],
-      );
-
-      const stateLookup = new Map<string, (typeof statesRes.rows)[number]>();
-      for (const s of statesRes.rows) {
-        stateLookup.set(`${s.enrollment_id}:${s.concept_id}`, s);
+      const learnersMap = new Map<
+        string,
+        { enrollment_id: string; learner_account_id: string; source_enrollment_id: string }
+      >();
+      const stateLookup = new Map<
+        string,
+        {
+          enrollment_id: string;
+          concept_id: string;
+          mastery_p: number;
+          state_label: string;
+          independent_count: number;
+        }
+      >();
+      for (const row of learnerStatesRes.rows) {
+        if (!learnersMap.has(row.enrollment_id)) {
+          learnersMap.set(row.enrollment_id, {
+            enrollment_id: row.enrollment_id,
+            learner_account_id: row.learner_account_id,
+            source_enrollment_id: row.source_enrollment_id,
+          });
+        }
+        if (
+          row.concept_id !== null &&
+          row.mastery_p !== null &&
+          row.state_label !== null &&
+          row.independent_count !== null
+        ) {
+          stateLookup.set(`${row.enrollment_id}:${row.concept_id}`, {
+            enrollment_id: row.enrollment_id,
+            concept_id: row.concept_id,
+            mastery_p: row.mastery_p,
+            state_label: row.state_label,
+            independent_count: row.independent_count,
+          });
+        }
       }
 
       const sharedRes = await client.query<{
@@ -500,9 +652,11 @@ export async function getCohortHeatmap(
       );
 
       return {
+        cachedResponse: null as unknown,
+        cacheKey,
         cohort_id: cohort.cohort_id,
         orderedConcepts,
-        learnersRes: learnersRes.rows,
+        learnersRes: [...learnersMap.values()],
         stateLookup,
         shared_content_issues: sharedRes.rows,
       };
@@ -513,12 +667,7 @@ export async function getCohortHeatmap(
     return null;
   }
 
-  const aliases = await resolveAccountAliases(
-    pools,
-    heatmapData.learnersRes.map((l) => l.learner_account_id),
-  );
-
-  return {
+  const buildHeatmapResponse = (aliases: Map<string, string>) => ({
     cohort_id: heatmapData.cohort_id,
     concepts: heatmapData.orderedConcepts.map((c) => ({
       concept_id: c.concept_id,
@@ -542,7 +691,23 @@ export async function getCohortHeatmap(
       }))
       .sort((a, b) => a.learner_alias.localeCompare(b.learner_alias)),
     shared_content_issues: heatmapData.shared_content_issues,
-  };
+  });
+
+  if (heatmapData.cachedResponse) {
+    return heatmapData.cachedResponse as ReturnType<typeof buildHeatmapResponse>;
+  }
+
+  const aliases = await resolveAccountAliases(
+    pools,
+    heatmapData.learnersRes.map((l) => l.learner_account_id),
+  );
+
+  const response = buildHeatmapResponse(aliases);
+  cohortHeatmapCache.set(heatmapData.cacheKey, {
+    value: response,
+    expiresAt: Date.now() + DASHBOARD_CACHE_TTL_MS,
+  });
+  return response;
 }
 
 /**
@@ -1157,6 +1322,7 @@ export async function assignIntervention(
     });
   }
 
+  invalidateCohortDashboardCache();
   return {
     intervention_id: txResult.intervention_id,
     alert_status: txResult.alert_status,

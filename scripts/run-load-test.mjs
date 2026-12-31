@@ -543,7 +543,17 @@ async function main() {
         },
       );
     }
-    await waitForReadyzHttps(serverPort);
+    try {
+      await waitForReadyzHttps(serverPort);
+    } catch (err) {
+      if (serverContainerName && dockerRunner) {
+        const logs = dockerRunner.exec(['logs', '--tail', '40', serverContainerName], {
+          capture: true,
+        });
+        console.error(logs.stdout || logs.stderr || '(no server container logs)');
+      }
+      throw err;
+    }
 
     runK6({
       dockerRunner,
